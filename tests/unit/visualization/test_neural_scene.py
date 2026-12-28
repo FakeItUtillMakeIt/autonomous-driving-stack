@@ -9,6 +9,7 @@ try:
 
     from tools.reconstruction.dataset import (
         camera_matrices,
+        local_points,
         project,
         seed_cloud,
         static_scan,
@@ -20,9 +21,39 @@ except ImportError:
 
 from tools.nuscenes.prepare_continuous import nu, synchronize
 from tools.reconstruction.benchmark import check_cameras
+from tools.reconstruction.prepare_v71 import (
+    local_points,
+    object_table,
+    training_rows,
+    world_points,
+)
 
 
 class Reconstruction(unittest.TestCase):
+    def test_async_split_excludes_entire_sensor_group(self):
+        frames = [{'lidar_timestamp': t, 'cameras': [
+            {'name': name, 'timestamp': t+1} for name in nu.CAMERA_ORDER]} for t in [100, 200]]
+        rows = [(name, {'timestamp': t+(name != nu.LIDAR_SENSOR)})
+                for t in [100, 150, 200] for name in [nu.LIDAR_SENSOR, *nu.CAMERA_ORDER]]
+        self.assertEqual(training_rows(rows, frames, 2), rows[:14])
+        with self.assertRaises(ValueError):
+            training_rows(rows[:-1], frames, 2)
+        with self.assertRaises(ValueError):
+            training_rows(rows+[rows[-1]], frames, 2)
+
+    def test_instance_moves_only_its_local_returns(self):
+        points = np.array([[2., 4, 0], [8, 8, 0]])
+        boxes = [[0, 2, 3, 0, 4, 2, 2, np.pi/2]]
+        local, ids = local_points(points, boxes)
+        np.testing.assert_array_equal(ids, [1, 0])
+        np.testing.assert_allclose(local[0], [1, 0, 0], atol=1e-6)
+        xyz, valid = world_points(local, ids, object_table(boxes, 2))
+        np.testing.assert_allclose(xyz, points)
+        self.assertTrue(valid.all())
+        moved = object_table([[0, 3, 4, 0, 4, 2, 2, 0]], 2)
+        np.testing.assert_allclose(world_points(local, ids, moved)[0], [[4, 4, 0], [8, 8, 0]])
+        self.assertEqual(world_points(local, ids, object_table([], 2))[1].tolist(), [False, True])
+
     def test_reject_unpaired_reference(self):
         with tempfile.TemporaryDirectory() as tmp:
             a, b = Path(tmp)/'a', Path(tmp)/'b'

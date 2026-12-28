@@ -44,6 +44,7 @@ std::array<size_t,11> CameraSurfaces::segment(const core::OccupancyPacket& occ,
         const cv::Matx34f proj(cams[k].projection.data());
         auto& view=sky[k];
         view.rays=proj.get_minor<3,3>(0,0)*inv;
+        view.eye=center-view.rays.inv()*cv::Vec3f(proj(0,3),proj(1,3),proj(2,3));
         view.mask=cv::Mat1b(height,width,uchar(0));
         for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
             auto& v=grids[k][y*width+x];

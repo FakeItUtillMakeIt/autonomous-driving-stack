@@ -16,6 +16,7 @@
 #include "nodes/visualization/free_view/disocclusion.h"
 #include "nodes/visualization/free_view/scene_light.h"
 #include "nodes/visualization/free_view/scene.h"
+#include "nodes/visualization/free_view/native_scene.h"
 #include "nodes/visualization/free_view/timeline.h"
 #include "nodes/visualization/free_view/local_map.h"
 #include "nodes/visualization/free_view/navigation_overlay.h"
@@ -27,6 +28,66 @@ namespace lidar_core::nodes::view {
 namespace {
 
 
+
+TEST(FreeView, NativeSceneRejectsConflictingInputs) {
+    nlohmann::json config={{"view3d_renderer","gaussian"},{"view3d_gaussian_scene","unused"},
+                           {"view3d_neural_layers","unused"}};
+    EXPECT_THROW((void)Camera(config),std::invalid_argument);
+    config.erase("view3d_neural_layers");
+    config["view3d_device"]="cpu";
+    EXPECT_THROW((void)Camera(config),std::invalid_argument);
+}
+
+TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-native.rvgs";
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(data),sizeof(data)); };
+        out.write("RVGS0001",8);
+        const unsigned header[]={2,2,2,4};
+        const uint64_t times[]={111,222};
+        const unsigned ids[]={0,1};
+        const float poses[]={0,0,0,1,0, 0,0,0,1,0, 0,0,0,1,0, 0,0,0,0,0};
+        // Far blue, then near red. The red instance disappears in frame 1.
+        const float geometry[]={0,0,8,.04,0,0,.04,0,.04,.9, 0,0,4,.04,0,0,.04,0,.04,.8};
+        float sh[24]={};
+        sh[0]=sh[1]=sh[13]=sh[14]=-1.77245385f;
+        sh[2]=sh[12]=1.77245385f;
+        write(header); write(times); write(ids); write(poses); write(geometry); write(sh);
+        ASSERT_TRUE(out.good());
+    }
+    auto renderer=loadNativeScene(path.string());
+    std::filesystem::remove(path);
+    MeshView m{35,33,30,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat3b image(m.height,m.width);
+    cv::Mat1f depth(m.height,m.width);
+    cv::Mat1b residual(m.height,m.width);
+    auto draw=[&](int frame,uint64_t stamp,bool bg=false) {
+        renderer->render(m,frame,stamp,image.data,depth.ptr<float>(),bg,residual.data);
+    };
+    EXPECT_THROW(draw(0,222),std::runtime_error);
+    EXPECT_THROW(draw(2,111),std::runtime_error);
+    draw(0,111);
+    EXPECT_NEAR(residual(16,17),5,1);
+    EXPECT_EQ(residual(0,0),255);
+    EXPECT_NEAR(image(16,17)[2],204,1);
+    EXPECT_NEAR(image(16,17)[0],46,1);
+    EXPECT_NEAR(depth(16,17),(4*.8+8*.18)/.98,.001);
+    EXPECT_GT(depth(0,0),1.e20f);
+    draw(1,222);
+    EXPECT_NEAR(image(16,17)[0],230,1);
+    EXPECT_NEAR(depth(16,17),8,.001);
+    m.eye[0]=100;
+    image.setTo(cv::Scalar(11,22,33));
+    depth.setTo(12);
+    draw(0,111,true);
+    EXPECT_EQ(image(16,17),cv::Vec3b(11,22,33));
+    EXPECT_EQ(depth(16,17),12);
+    draw(0,111);
+    EXPECT_EQ(cv::countNonZero(image.reshape(1)),0);
+    EXPECT_GT(depth(16,17),1.e20f);
+}
 
 TEST(FreeView, StaticNeuralLayerRespectsLiveDepthAndTrackedSilhouettes) {
     cv::Mat img(8,8,CV_8UC3,cv::Scalar::all(50));

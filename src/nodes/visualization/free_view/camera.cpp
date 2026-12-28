@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "native_scene.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -16,6 +17,14 @@ float setting(const nlohmann::json& j, const char* key, float fallback, float lo
 Camera::Camera(const nlohmann::json& j) {
     camera_dump=j.value("view3d_camera_dump","");
     neural_layers=j.value("view3d_neural_layers","");
+    const auto scene=j.value("view3d_gaussian_scene",std::string{});
+    const auto bg=j.value("view3d_gaussian_background","distant");
+    if (bg=="online") background=Background::Online;
+    else if (bg=="black") background=Background::Black;
+    else if (bg!="distant") throw std::invalid_argument("unknown Gaussian background");
+    if (!scene.empty() && (!neural_layers.empty() || j.value("view3d_device","auto")=="cpu" ||
+                           j.value("view3d_renderer","raycast")!="gaussian"))
+        throw std::invalid_argument("native scene requires CUDA Gaussian rendering without precomputed layers");
     virtual_view=j.value("view3d_virtual",false);
     if (virtual_view && (!camera_dump.empty() || !neural_layers.empty()))
         throw std::invalid_argument("virtual mode cannot export or composite neural layers");
@@ -60,6 +69,7 @@ Camera::Camera(const nlohmann::json& j) {
         throw std::invalid_argument("unknown view3d_mode");
     follow = j.value("view3d_follow_ego", mode!="world");
     rotating = j.value("view3d_auto_rotate", mode=="orbit");
+    if (!scene.empty()) native_scene=loadNativeScene(scene);
 }
 
 void Camera::rotate(float dx, float dy) {

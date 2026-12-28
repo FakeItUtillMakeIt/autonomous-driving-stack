@@ -54,7 +54,11 @@ struct CameraSurfaces {
     DepthStats depth_stats;
     int version=10;
     float ego_light=1;
-    struct SkyView { cv::Matx33f rays; cv::Mat1b mask; };
+    struct SkyView {
+        cv::Matx33f rays;
+        cv::Mat1b mask;
+        cv::Vec3f eye{};  // World-space camera centre at exposure time.
+    };
     std::vector<SkyView> sky;
     std::array<size_t,11> segment(const core::OccupancyPacket& grid, const core::Transform4f& pose,
                                    const std::vector<core::CameraColorObservation>& cams);

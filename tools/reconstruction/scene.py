@@ -1,6 +1,7 @@
 """Fit static LiDAR-anchored Gaussians and render matched RealityView cameras."""
 import argparse
 import json
+import math
 from pathlib import Path
 
 import cv2
@@ -33,11 +34,46 @@ def initial(samples, budget, rng):
     return params, gpu(xyz.copy()), gpu(normal)
 
 
+def place(xyz, q, t):
+    # Object yaw is supplied by interpolated annotations, not an online prediction.
+    c, s = t[:, 3], t[:, 4]
+    x, y, z = xyz.unbind(1)
+    world = torch.stack((c*x-s*y, s*x+c*y, z), 1)+t[:, :3]
+    half = .5*torch.atan2(s, c)
+    a, b = half.cos(), half.sin()
+    w, x, y, z = q.unbind(1)
+    rot = torch.stack((a*w-b*z, a*x-b*y, a*y+b*x, a*z+b*w), 1)
+    return world, rot
+
+
+def frame_model(p, frame=None):
+    """Static-only evaluation or a world-space snapshot with present moving instances."""
+    if 'ids' not in p:
+        return p
+    ids = p['ids']
+    keep = ids == 0
+    if frame is not None:
+        table = p['replay'][frame]
+        keep = (table[:, 3:].abs().sum(1) > 0)[ids]
+    model = {key: p[key][keep] for key in ('xyz', 'quat', 'log_scale', 'opacity', 'dc', 'sh')}
+    if frame is not None:
+        model['xyz'], model['quat'] = place(model['xyz'], model['quat'], table[ids[keep]])
+    return model
+
+
+def export_ply(model, path):
+    export_splats(model['xyz'], model['log_scale'], model['quat'], model['opacity'],
+                  model['dc'][:, None], model['sh'], save_to=str(path))
+
+
 def render(p, intrinsic, view, w, h):
     colors = torch.cat((p['dc'][:, None], p['sh']), dim=1)
+    degree = math.isqrt(colors.shape[1])-1
+    if (degree+1)**2 != colors.shape[1]:
+        raise ValueError("Invalid spherical harmonic coefficient count")
     data, alpha, _ = rasterization(p['xyz'], normalize(p['quat']), p['log_scale'].exp(),
                                    p['opacity'].sigmoid(), colors, gpu(view)[None], gpu(intrinsic)[None],
-                                   w, h, near_plane=.4, far_plane=65, sh_degree=1, render_mode='RGB+ED')
+                                   w, h, near_plane=.4, far_plane=65, sh_degree=degree, render_mode='RGB+ED')
     return data[0, :, :, :3], data[0, :, :, 3], alpha[0, :, :, 0]
 
 
@@ -147,6 +183,11 @@ def layers(args):
     files = sorted(args.cameras.glob('*.json'), key=lambda f: int(f.stem))
     if not files:
         raise ValueError('No matched camera files')
+    if args.snapshot is not None:
+        if not 0 <= args.snapshot < len(files):
+            raise ValueError('Snapshot index outside camera sequence')
+        snapshot = frame_model(p, args.snapshot)
+        export_ply({key: value.cpu() for key, value in snapshot.items()}, args.out/'snapshot.ply')
     coverage = []
     for index, file in enumerate(files):
         camera = json.loads(file.read_text())
@@ -159,7 +200,7 @@ def layers(args):
         view = np.eye(4)
         view[:3, :3] = np.diag([1, -1, 1]) @ np.reshape(camera['axes'], (3, 3))
         view[:3, 3] = -view[:3, :3] @ camera['eye']
-        rgb, z, alpha = render(p, k, view, w, h)
+        rgb, z, alpha = render(frame_model(p, index), k, view, w, h)
         rgba = torch.cat((rgb/alpha.clamp_min(.001)[:, :, None], alpha[:, :, None]), dim=2)
         image = (rgba.clamp(0, 1)*255).round().byte().cpu().numpy()
         depth = (z*1000).round().clamp(0, 65000).cpu().numpy().astype('uint16')
@@ -183,6 +224,7 @@ def main():
     fit.add_argument('--holdout', type=int, default=10)
     draw = commands.add_parser('layers')
     draw.add_argument('model', type=Path)
+    draw.add_argument('--snapshot', type=int, help='Save world PLY including visible actors at this frame')
     draw.add_argument('cameras', type=Path)
     for sub in (fit, draw):
         sub.add_argument('out', type=Path)

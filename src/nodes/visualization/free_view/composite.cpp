@@ -1,4 +1,6 @@
 #include "composite.h"
+#include "disocclusion.h"
+#include "scene_light.h"
 #include "navigation_overlay.h"
 #include "raster.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -20,6 +22,7 @@ using V = cv::Vec3f;
 struct Vertex {
     float x,y,z;
     V color;
+    V uvz{};
 };
 
 struct Lens {
@@ -46,6 +49,7 @@ struct Canvas {
     int index = -1;
     cv::Mat1f* quality = nullptr;
     float confidence=1.f;
+    const cv::Mat3b* source=nullptr;
     void triangle(const Vertex& a,const Vertex& b,const Vertex& c) {
         if (!a.z || !b.z || !c.z) return;
         const float left=std::max(0.f,std::min({a.x,b.x,c.x}));
@@ -69,7 +73,12 @@ struct Canvas {
                 front[x]=z;
                 if (quality) (*quality)(y,x)=confidence;
                 if (owner) (*owner)(y,x)=index;
-                if (row) row[x]=(a.color*wa+b.color*wb+c.color*wc)*z;
+                if (row && source) {
+                    const V tex=a.uvz*wa+b.uvz*wb+c.uvz*wc;
+                    const auto col=sampleSource(source->data,source->cols,source->rows,
+                                                tex[0]/tex[2],tex[1]/tex[2]);
+                    row[x]=cv::Vec3b(uchar(col),uchar(col>>8),uchar(col>>16));
+                } else if (row) row[x]=(a.color*wa+b.color*wb+c.color*wc)*z;
             }
         }
     }
@@ -93,10 +102,36 @@ cv::Mat1f trackDepth(const CameraSurfaces& surfaces, const Lens& lens, cv::Size 
             p[i] = lens.project(box.corners[i], {});
             visible &= p[i].z > 1;
         }
-        if (!visible) continue;
+        // A crossing track can straddle the near plane. Clip the visible
+        // part of each face instead of discarding the whole silhouette.
+        if (!visible && surfaces.version<41) continue;
         for (int axis : {1,2,4}) {
             const int u = axis == 1 ? 2 : 1, v = 7 ^ axis ^ u;
             for (int base : {0,axis}) {
+                if (!visible) {
+                    std::array<V,8> face{box.corners[base],box.corners[base|u],
+                                         box.corners[base|u|v],box.corners[base|v]};
+                    int n=4;
+                    auto clip=[&](float plane,bool near) {
+                        std::array<V,8> polygon;
+                        int count=0;
+                        for (int i=0;i<n;++i) {
+                            const auto a=face[i],b=face[(i+1)%n];
+                            const float da=(a-lens.eye).dot(lens.forward)-plane;
+                            const float db=(b-lens.eye).dot(lens.forward)-plane;
+                            if ((da>=0)==near) polygon[count++]=a;
+                            if ((da>=0)!=(db>=0)) polygon[count++]=a+(b-a)*(da/(da-db));
+                        }
+                        n=count;
+                        std::copy_n(polygon.begin(),n,face.begin());
+                    };
+                    clip(.11f,true);
+                    clip(lens.far-.001f,false);
+                    for (int j=2;j<n;++j)
+                        mask.triangle(lens.project(face[0],{}),lens.project(face[j-1],{}),
+                                      lens.project(face[j],{}));
+                    continue;
+                }
                 mask.triangle(p[base],p[base|u],p[base|u|v]);
                 mask.triangle(p[base],p[base|u|v],p[base|v]);
             }
@@ -112,7 +147,7 @@ bool behindTrack(const cv::Mat1f& limit, int y, int x, float z) {
 
 // A cluster of overlapping splats may have high pixel coverage even when
 // the returns span unrelated depths. Check support outside a single footprint.
-void filterMap(const cv::Mat1b& fromMap, cv::Mat1f& depth, const cv::Mat1f& limit) {
+void filterMap(const cv::Mat1b& fromMap, cv::Mat1f& depth, const cv::Mat1f& limit, bool slender) {
     const int radius = std::max(3,depth.rows/108);
     cv::Mat1b reject(depth.size(),uchar(0));
     cv::parallel_for_(cv::Range(0,depth.rows),[&](cv::Range range) {
@@ -138,7 +173,23 @@ void filterMap(const cv::Mat1b& fromMap, cv::Mat1f& depth, const cv::Mat1f& limi
                     votes += std::abs(row[x+dx]-z) < tolerance;
                 }
             }
-            if (2*votes <= valid) dst[x] = 255;
+            if (2*votes>valid) continue;
+            // Poles can have support along only one axis. Require continuity
+            // all the way beyond a single splat on BOTH sides of the pixel.
+            bool line=false;
+            if (slender && votes>=2) for (auto dir:{cv::Point{0,1},cv::Point{1,0},
+                                                     cv::Point{1,1},cv::Point{1,-1}}) {
+                if (x<radius*dir.x || x+radius*dir.x>=depth.cols ||
+                    y<radius*std::abs(dir.y) || y+radius*std::abs(dir.y)>=depth.rows) continue;
+                bool good=true;
+                for (int j=radius;j>0;--j) {
+                    const int u=dir.x*j,v=dir.y*j;
+                    if (std::abs(depth(y+v,x+u)-z)>tolerance ||
+                        std::abs(depth(y-v,x-u)-z)>tolerance) { good=false; break; }
+                }
+                if (good) { line=true; break; }
+            }
+            if (!line) dst[x]=255;
         }
     }
     },4);
@@ -205,6 +256,44 @@ void paintVehicles(const CameraSurfaces& surfaces, const Lens& lens, const cv::M
     LOG_INFO_FMT("[VehicleView] painted={}",painted);
 }
 
+// Isolate object splats by projected instance and depth. Their colour is
+// display-only, never fed back to the static map, depth or temporal history.
+void drawInstances(const CameraSurfaces& s,const MeshView& view,const cv::Mat1i& owner,
+                   const cv::Mat1f& depth,cv::Mat& img) {
+    for (size_t k=0;k<s.occluders.size();++k) {
+        const auto& obj=s.occluders[k];
+        std::vector<Projected> projected;
+        cv::Rect roi;
+        for (auto& g:obj.model) {
+            Projected p;
+            if (!projectSplat(g,view,true,p)) continue;
+            roi|=cv::Rect(p.x0,p.y0,p.x1-p.x0+1,p.y1-p.y0+1);
+            projected.push_back(p);
+        }
+        if (roi.empty()) continue;
+        cv::Mat1f z(roi.size(),1.e30f);
+        cv::Mat4f accum(roi.size(),cv::Vec4f::all(0));
+        for (bool blend:{false,true}) for (const auto& p:projected)
+            for (int y=p.y0;y<=p.y1;++y) for (int x=p.x0;x<=p.x1;++x) {
+                if (owner(y,x)!=int(k) || depth(y,x)+.15f<p.depth) continue;
+                const float dist=gaussianDistance(p,x-p.u,y-p.v);
+                if (dist>p.cutoff) continue;
+                float& front=z(y-roi.y,x-roi.x);
+                if (!blend) front=std::min(front,p.depth);
+                else if (p.depth<front+.13f)
+                    accum(y-roi.y,x-roi.x)+=cv::Vec4f(p.b,p.g,p.r,1)*(p.opacity*std::exp(-.5f*dist));
+            }
+        for (int i=0;i<roi.height;++i) for (int j=0;j<roi.width;++j) {
+            const auto& a=accum(i,j);
+            if (a[3]<.08f) continue;
+            int y=i+roi.y,x=j+roi.x;
+            auto& pixel=img.at<cv::Vec3b>(y,x);
+            const float alpha=(depth(y,x)>z(i,j)+.38f?.90f:.28f)*std::min(1.f,a[3]);
+            pixel=V(pixel)*(1-alpha)+V(a[0],a[1],a[2])*(alpha/a[3]);
+        }
+    }
+}
+
 void texture(const CameraSurfaces& surfaces,const Lens& lens,Canvas canvas) {
     const int w=surfaces.width,h=surfaces.height;
     std::vector<Vertex> screen(size_t(w)*h);
@@ -219,10 +308,13 @@ void texture(const CameraSurfaces& surfaces,const Lens& lens,Canvas canvas) {
         Canvas layer{surfaces.reality ? cv::Mat(colors.back()) : canvas.image,
                      surfaces.reality ? depths.back() : canvas.depth};
         if (surfaces.reality) layer.quality=&weights.back();
+        if (surfaces.pixels.size()==surfaces.grids.size())
+            layer.source=&surfaces.pixels[&grid-surfaces.grids.data()];
         for (size_t i=0;i<grid.size();++i) {
             const auto& p=grid[i];
             auto& v=screen[i];
             v=p.camera_z>0 ? lens.project(p.world,p.bgr) : Vertex{};
+            if (layer.source) v.uvz=V(4*(i%w)+1.5f,4*(i/w)+1.5f,1)*p.camera_z;
             // Break ties on overlapping coplanar surfaces in favour of the
             // camera looking most directly at the sample.
             const float lateral=(float(i%w)+.5f)/w-.5f;
@@ -276,6 +368,110 @@ void texture(const CameraSurfaces& surfaces,const Lens& lens,Canvas canvas) {
             if (total>0) {
                 canvas.image.at<cv::Vec3b>(y,x)=sum/total;
                 canvas.depth(y,x)=nearest;
+            }
+        }
+    }
+}
+
+// Reproject the two best historical views into a separate z buffer. A historical
+// triangle cannot replace a measured silhouette, nor a tracked foreground object.
+void recoverViews(const Render3DConfig& view,const CameraSurfaces& s,const Lens& lens,
+                  const cv::Mat1f& limit,cv::Mat& image,cv::Mat1f& depth,bool gpu) {
+    auto selected=s.select(lens.eye,lens.forward);
+    // Nonadjacent atlas tiles are separated by invalid depth gutters. The
+    // atlas has the same depth, track and photometric gates as past frames.
+    if (s.atlas) selected.push_back(s.atlas.get());
+    if (selected.empty()) return;
+    cv::Mat3b color(image.size());
+    cv::Mat1f z(image.size());
+    if (gpu) {
+        const void* grids[3]{};
+        const unsigned char* pixels[3]{};
+        uint64_t key=0;
+        for (size_t j=0;j<selected.size();++j) {
+            grids[j]=selected[j]->grid.data();
+            pixels[j]=selected[j]->pixels.data;
+            key=key*0x9e3779b185ebca87ULL+selected[j]->uid;
+        }
+        TextureInput input{grids,int(selected.size()),s.width,s.height,nullptr,0,0,true,true};
+        if (std::all_of(pixels,pixels+selected.size(),[](auto* p){return p!=nullptr;})) input.pixels=pixels;
+        if (!rasterCuda(nullptr,0,meshView(view),&input,key,color.data,z.ptr<float>(),nullptr))
+            throw std::runtime_error("Historical texture rasterization failed");
+    } else {
+        CameraSurfaces past;
+        past.width=s.width; past.height=s.height; past.reality=true;
+        for (auto* frame:selected) {
+            past.grids.push_back(frame->grid);
+            if (!frame->pixels.empty()) past.pixels.push_back(frame->pixels);
+        }
+        z.setTo(1.e30f);
+        texture(past,lens,{color,z});
+    }
+    // Immutable input prevents both scan-order bleed and worker stripe seams.
+    const cv::Mat1f original=s.version>=41 ? depth.clone() : cv::Mat1f{};
+    cv::Vec2i totals[4]{};
+    cv::parallel_for_(cv::Range(0,4),[&](cv::Range range) {
+      for (int part=range.start;part<range.end;++part) {
+       int filled=0,blended=0;
+       for (int y=1+(z.rows-2)*part/4;y<1+(z.rows-2)*(part+1)/4;++y) {
+        auto* row=image.ptr<cv::Vec3b>(y);
+        for (int x=1;x<z.cols-1;++x) {
+            float h=z(y,x);
+            if (!(h>1.5f && h<55) || (!limit.empty() && limit(y,x)<1.e20f)) continue;
+            float& d=depth(y,x);
+            const float eps=.14f+.02f*h;
+            if (d>1.e20f) {
+                if (s.version>=41) {
+                    const float around[]={original(y-1,x),original(y+1,x),original(y,x-1),original(y,x+1)};
+                    const float lo=*std::min_element(around,around+4);
+                    if (lo<h-eps) continue;
+                    int far=0;
+                    for (float a:around) far+=a<1.e20f && a>h+2*eps;
+                    if (far>=3 && lo>h+2*eps) continue;
+                    // Isolated historical fragments cannot start a new silhouette.
+                    int votes=0;
+                    for (float a:{z(y-1,x),z(y+1,x),z(y,x-1),z(y,x+1)}) votes+=std::abs(a-h)<eps;
+                    if (votes<2) continue;
+                } else if (std::min({y==1+(z.rows-2)*part/4?d:depth(y-1,x),
+                              y==(z.rows-2)*(part+1)/4?d:depth(y+1,x),
+                              depth(y,x-1),depth(y,x+1)})<h-eps)
+                    continue;
+                row[x]=color(y,x); d=h; ++filled;
+            } else if (std::abs(h-d)<eps) {
+                const V diff=V(color(y,x))-V(row[x]);
+                if (diff.dot(diff)>8400) continue;
+                const float w=.48f*(1-std::abs(h-d)/eps);
+                row[x]=V(row[x])+diff*w;
+                ++blended;
+            }
+        }
+    }
+       totals[part]={filled,blended};
+      }
+    });
+    auto total=totals[0]+totals[1]+totals[2]+totals[3];
+    LOG_INFO_FMT("[Reproject] views={} filled={} blended={}",selected.size(),total[0],total[1]);
+}
+
+// Pure rotation: sky has no finite geometry and never feeds TAA depth.
+void renderSky(const CameraSurfaces& s,const Lens& lens,const cv::Mat1f& limit,
+               const cv::Mat1f& depth,cv::Mat& image) {
+    if (s.sky.size()!=s.pixels.size() || s.sky.empty()) return;
+    for (int y=0;y<image.rows;++y) {
+        const auto base=lens.forward-lens.up*((y-lens.cy)/lens.focal);
+        if (base[2]<0) break;
+        for (int x=0;x<image.cols;++x) {
+            if (depth(y,x)<1.e20f || (!limit.empty() && limit(y,x)<1.e20f)) continue;
+            const auto ray=base+lens.right*((x-lens.cx)/lens.focal);
+            float best=0;
+            for (size_t k=0;k<s.sky.size();++k) {
+                const auto p=s.sky[k].rays*ray;
+                if (p[2]<=best) continue;
+                float u=p[0]/p[2],v=p[1]/p[2];
+                if (!(u>=0 && v>=0 && u<4*s.width && v<4*s.height) ||
+                    !s.sky[k].mask(int(v)/4,int(u)/4)) continue;
+                image.at<cv::Vec3b>(y,x)=s.pixels[k](int(v),int(u));
+                best=p[2];
             }
         }
     }
@@ -382,15 +578,15 @@ void recoverHistory(cv::Mat4f& samples,const cv::Mat1f& depth,const Lens& lens,
     LOG_INFO_FMT("[RealityView] history_pixels={}",hits.size());
 }
 
-void fillGaps(cv::Mat& image, const cv::Mat1f& depth,const Lens& lens,const CameraSurfaces& surfaces,
+int fillGaps(cv::Mat& image, const cv::Mat1f& depth,const Lens& lens,const CameraSurfaces& surfaces,
               const std::vector<core::TextureViews>& tiles, const cv::Mat1f& limit) {
     const cv::Mat1b holes=depth>1.e20f;
     const int count=cv::countNonZero(holes);
-    if (!count) return;
+    if (!count) return 0;
     if (size_t(count)==image.total()) {
         // The last unsupported splat may have been removed by filterMap.
         image.setTo(cv::Scalar(16,12,12));
-        return;
+        return count;
     }
     // Accumulate directly at half resolution. Only holes need a full-size
     // estimate, so avoid allocating two screen-sized float4 buffers.
@@ -452,11 +648,13 @@ void fillGaps(cv::Mat& image, const cv::Mat1f& depth,const Lens& lens,const Came
         }
     }
     },4);
+    return count;
 }
 // Generic, display-only crossover in ego coordinates (metres). Faces share
 // the scene depth test so nearby poles and vehicles can occlude the body.
 void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
-                 const Lens& lens,Canvas canvas,const VehicleAsset* asset, VehicleMotion motion) {
+                 const Lens& lens,Canvas canvas,const VehicleAsset* asset,VehicleMotion motion,
+                 bool shadow=true,const VehicleLayer* body=nullptr,float ambient=1) {
     const V base(pose.ego_x,pose.ego_y,pose.ego_z-height);
     const V f(std::cos(pose.ego_yaw),std::sin(pose.ego_yaw),0), l(-f[1],f[0],0);
     auto vertex=[&](V p,V color) {
@@ -473,7 +671,7 @@ void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
         auto v=vertex({x,x>0 ? -y:y,0},{});
         if (v.z) hull.emplace_back(cvRound(v.x),cvRound(v.y));
     }
-    if (hull.size()==4) {
+    if (shadow && hull.size()==4) {
         const float sigma=std::clamp(lens.focal/float(cv::norm(base-lens.eye))*.14f,1.f,24.f);
         // Restrict the wide blur to the shadow footprint and its filter support.
         const int pad=cvCeil(4*sigma);
@@ -499,6 +697,12 @@ void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
                     canvas.image.at<cv::Vec3b>(y,x)*=1-shadow(j,i)/255.f;
             }
         }
+    }
+    if (body) {
+        const cv::Mat1b visible=body->z<canvas.depth;
+        body->color.copyTo(canvas.image,visible);
+        body->z.copyTo(canvas.depth,visible);
+        return;
     }
     if (asset) {
         // Vertex lighting in linear space. Analytic sky/ground reflection,
@@ -530,7 +734,8 @@ void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
                 const V spec=V::all(.04f)+part.base*(part.metallic*.55f);
                 V light=part.base*(.34f+.21f*n[2]+.62f*std::max(0.f,sun.dot(n)))+
                     (env+V::all(sunspot*1.7f)).mul(spec*(1-fresnel)+V::all(fresnel))*(1-r*.9f);
-                light*=std::clamp(.49f+.74f*p[2],.46f,1.f);
+                // Exposure affects reflected light but never dims emitters.
+                light*=ambient*std::clamp(.49f+.74f*p[2],.46f,1.f);
                 light+=part.emit*1.1f;
                 for (float& c:light.val) c=255*std::sqrt(std::clamp(c,0.f,1.f));
                 screen[i]=lens.project(world,light);
@@ -819,14 +1024,72 @@ void paintNavigationOverlay(const NavigationOverlay& navigation,
     }
 }
 
+
+// Snapshot ownership stays with Scene::render. GPU work finishes before the
+// borrowed input arrays, selection and track masks go out of scope.
+VehicleLayer prepareVehicle(const Render3DConfig& view,const core::TemporalOccupancyPacket& pose,
+                            float height,const VehicleAsset& asset,VehicleMotion motion,float ambient) {
+    VehicleLayer layer;
+    layer.color.create(view.height,view.width);
+    layer.z=cv::Mat1f(view.height,view.width,1.e30f);
+    drawVehicle(pose,height,Lens(view),{layer.color,layer.z},&asset,motion,false,nullptr,ambient);
+    return layer;
+}
+
+void renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBatch& batch,
+                    cv::Mat& img,cv::Mat1f& depth,TemporalResolve& history) {
+    const Lens lens(view);
+    cv::Mat1i owner;
+    const auto limit=trackDepth(s,lens,img.size(),owner);
+    batch.limit=limit.empty()?nullptr:limit.ptr<float>();
+    auto selected=s.select(lens.eye,lens.forward);
+    if (s.atlas) selected.push_back(s.atlas.get());
+    std::vector<const void*> grids;
+    std::vector<const unsigned char*> pixels;
+    for (const auto* frame:selected) {
+        if (frame->grid.size()!=size_t(s.width)*s.height ||
+            frame->pixels.size()!=cv::Size(4*s.width,4*s.height) || !frame->pixels.isContinuous()) continue;
+        grids.push_back(frame->grid.data());
+        pixels.push_back(frame->pixels.data);
+        batch.history_id=batch.history_id*0x9e3779b185ebca87ULL+frame->uid;
+    }
+    batch.past={grids.data(),int(grids.size()),s.width,s.height,nullptr,0,0,true,true,pixels.data()};
+    if (s.sky.size()==s.grids.size() && s.sky.size()<=6) {
+        batch.sky_count=int(s.sky.size());
+        for (int i=0;i<batch.sky_count;++i)
+            std::copy_n(s.sky[i].rays.val,9,batch.sky[i]);
+    }
+    if (!history.resident) {
+        history.device.reset();
+        history.rgb.release();
+        history.z.release();
+        history.resident=makeDisplayDevice();
+    }
+    DisplayStats stats;
+    if (!history.resident->render(batch,img.data,depth.ptr<float>(),stats))
+        throw std::runtime_error("Native CUDA composition failed");
+    history.source=batch.pose_source;
+    history.id=batch.frame;
+    history.old=batch.camera;
+    LOG_INFO_FMT("[SurfaceResolve] frame={} missing={} reprojected={} bracketed={} sky={}",
+                 batch.frame,stats.missing,stats.reprojected,stats.bracketed,stats.sky);
+    if (!owner.empty()) {
+        paintVehicles(s,lens,owner,limit,depth,img);
+        drawInstances(s,batch.camera,owner,depth,img);
+    }
+    if (s.version>=59) sceneLight(s,batch.camera,depth,img);
+}
+
 void composite(const Render3DConfig& view,const core::TemporalOccupancyPacket& pose,
                const CameraSurfaces* surfaces,bool vehicle,cv::Mat1b from_map,cv::Mat& img,cv::Mat1f& depth,
                const Perception* perception,Layers layers,
                const std::vector<core::TextureViews>& tiles,
                const NavigationOverlay* navigation, float time, TemporalResolve* history,
-               const VehicleAsset* asset, VehicleMotion wheels, const Render3DConfig* output) {
+               const VehicleAsset* asset, VehicleMotion wheels, const Render3DConfig* output, bool gpu,bool resolved,
+               const VehicleLayer* body) {
     const Lens lens(view);
-    if (surfaces && !surfaces->grids.empty()) {
+    if (!resolved && surfaces && !surfaces->grids.empty()) {
+        if (history) history->resident.reset();
         // Prefer current camera texture over nearby map samples. Keep closer
         // occluders and use the map in gaps between source views.
         if (from_map.empty()) {
@@ -841,10 +1104,27 @@ void composite(const Render3DConfig& view,const core::TemporalOccupancyPacket& p
         // Keep supported samples, interpolate the remainder with their neighbours.
         cv::Mat1i owner;
         const auto limit = trackDepth(*surfaces,lens,img.size(),owner);
-        filterMap(from_map,depth,limit);
-        fillGaps(img,depth,lens,*surfaces,tiles,limit);
-        if (history) history->resolve(meshView(view),img,depth,limit,pose.frame_id,int(pose.pose_source));
-        if (!owner.empty()) paintVehicles(*surfaces,lens,owner,limit,depth,img);
+        filterMap(from_map,depth,limit,surfaces->version>=41);
+        if (surfaces->atlas || !surfaces->candidates.empty()) recoverViews(view,*surfaces,lens,limit,img,depth,gpu);
+        const int missing=fillGaps(img,depth,lens,*surfaces,tiles,limit);
+        if (surfaces->version>=41) {
+            // Sample the history before the sky pass. A true sky pixel can
+            // still override colour in an unmeasured region.
+            int paired=0,extended=0;
+            const int recovered=missing ? resolveDisocclusions(*surfaces,meshView(view),depth,
+                                                                limit,img,&paired,&extended) : 0;
+            LOG_INFO_FMT("[Disocclusion] missing={} verified={} paired={} extended={}",
+                         missing,recovered,paired,extended);
+        }
+        renderSky(*surfaces,lens,limit,depth,img);
+        if (history) history->resolve(meshView(view),img,depth,limit,pose.frame_id,
+                                      int(pose.pose_source),surfaces->version>=41,
+                                      gpu && surfaces->version>=45);
+        if (!owner.empty()) {
+            paintVehicles(*surfaces,lens,owner,limit,depth,img);
+            if (surfaces->version>=25) drawInstances(*surfaces,meshView(view),owner,depth,img);
+        }
+        if (surfaces->version>=59) sceneLight(*surfaces,meshView(view),depth,img);
         cv::Mat soft;
         cv::GaussianBlur(img,soft,{},.002*img.rows);
         cv::addWeighted(img,1.35,soft,-.35,0,img);
@@ -857,7 +1137,7 @@ void composite(const Render3DConfig& view,const core::TemporalOccupancyPacket& p
     }
     if (perception) paintPerception(*perception,layers,meshView(target),depth,img);
     if (vehicle) drawVehicle(pose,time < 0 && surfaces && !surfaces->grids.empty() ? -surfaces->plane[2] : 1.84f,
-                             Lens(target),{img,depth},asset,wheels);
+                             Lens(target),{img,depth},asset,wheels,true,body,surfaces?surfaces->ego_light:1.f);
     if (navigation) paintNavigationOverlay(*navigation,pose,target,depth,img,time);
 }
 } // namespace lidar_core::nodes::view

@@ -38,4 +38,41 @@ inline Scene sampleScene(const History& frames, RenderClock::time_point at,
     out.sample_time=at;
     return out;
 }
+
+// Follow recent producer age with a bounded slew. Buffering one extra map
+// to interpolate at 10 Hz would alone cost up to 100 ms.
+struct DisplayLag {
+    using D=RenderClock::duration;
+    D lag{};
+    D observe(D age, D ceiling) {
+        using namespace std::chrono;
+        const auto target=std::clamp<D>(age+milliseconds(14),std::min<D>(ceiling,milliseconds(65)),ceiling);
+        if (lag==D{}) lag=target;
+        else lag+=std::clamp<D>((target-lag)/4,-milliseconds(4),milliseconds(6));
+        return lag;
+    }
+};
+
+// Continue only the virtual camera anchor over a short interval. Geometry,
+// track positions, snapshot times and all planning inputs remain unchanged.
+inline bool coastCamera(Scene& out, const History& frames, RenderClock::time_point t) {
+    if (frames.size()<2) return false;
+    const auto& a=*frames[frames.size()-2];
+    const auto& b=*frames.back();
+    const auto dt=b.sample_time-a.sample_time;
+    const auto ahead=t-b.sample_time;
+    if (ahead<=RenderClock::duration::zero() || ahead>std::chrono::milliseconds(85) ||
+        dt<std::chrono::milliseconds(35) || dt>std::chrono::milliseconds(160) ||
+        a.reset_map || b.reset_map || a.pose.pose_source!=b.pose.pose_source ||
+        b.pose.frame_id!=a.pose.frame_id+1 || out.upload_id!=b.upload_id) return false;
+    const float sec=std::chrono::duration<float>(dt).count();
+    const float dx=b.pose.ego_x-a.pose.ego_x,dy=b.pose.ego_y-a.pose.ego_y;
+    const float yaw=std::remainder(b.pose.ego_yaw-a.pose.ego_yaw,float(2*CV_PI));
+    if (!(std::hypot(dx,dy)<55*sec && std::abs(yaw)<1.5f*sec)) return false;
+    const float f=std::min(1.f,std::chrono::duration<float>(ahead).count()/sec);
+    out.pose.ego_x+=dx*f;
+    out.pose.ego_y+=dy*f;
+    out.pose.ego_yaw+=yaw*f;
+    return true;
+}
 } // namespace lidar_core::nodes::view

@@ -180,6 +180,265 @@ mkdir -p build/out/reality
 - `view3d_show_inset=false` 隐藏左下角小地图。保留 `view3d_local_map=true` 以配对全局建图结果和当前帧。启用 `view3d_path_only` 可单独显示路径。关闭它和 `view3d_perception` 会隐藏诊断图层。
 - 建议用相同机位、相同分辨率和新建数据库切换 `reality_view` 做对照。检查细杆、树冠、路沿和转弯处的错位。记录 `[FreeView]` 的 missed 和 `[ReplayLatency]` 的 total_ms，后者仅为内部回放分发到首次写出的延迟，不是实车端到端延迟。
 
+### RealityView V5.1 至 V6.0
+
+回放工具默认选择 V6.0。输入是一组带内外参和采集时间的六相机序列、点云和连续位姿。以下处理只影响可视化。每个版本包含之前阶段的功能，版本号用整数指定。
+
+| 版本 | 功能和限制 |
+| --- | --- |
+| V5.1 | 新增独立的 validate_views.py。检查时间、重复帧、投影往返、亮度、雷达和图像边缘偏差。回放仍采用 V5.0 渲染参数。 |
+| V5.2 | 最多缓存 12 次历史扫描，保留最近 1.2 秒。变换到当前坐标，按距离和年龄采样，剔除运动目标区域。在 7×5 邻域按颜色、距离和当前激光命中拟合局部逆深度。 |
+| V5.3 | 在标定重叠视野中沿极线搜索 7 个逆深度候选，检查局部对比、遮挡和最佳匹配的唯一性。弱纹理和强深度约束处不做立体修正。 |
+| V5.4 | 用 32,768 个槽位保存短期世界坐标高斯，按历史支持、空闲证据、距离和年龄更新。定位退化、时间跳变或重置会清空缓存。 |
+| V5.5 | 在车辆局部坐标中，用有雷达支持的表面修正跟踪抖动。歧义或观测不足时保留当前测量。 |
+| V5.6 | 跨相机曝光与历史同一表面的亮度共同约束绝对增益。用地平面约束低置信度路面，保护可靠雷达回波。 |
+| V5.7 | 在已有多视角解码器上在线学习颜色、透明度和深度不确定性。后续到达的观测先评分再更新，不确定性只收紧非锚点高斯。权重随回放重置，未离线重训基础网络。 |
+| V5.8 | CUDA 深度拟合、双流纹理光栅化、历史深度重投影、局部插值、颜色金字塔和时域融合。缓存最多四个先前显示时刻，拒绝动态掩膜、跳帧、时间倒退或过大视角变化。补出的深度不作为下一轮重投影来源。自车模型并行绘制，最终与场景比较深度。 |
+| V5.9 | 在有模型和跟踪支持的车辆底部增加接触阴影，仅作用于深度可见的路面像素。六路图像亮度的中位数经过时间平滑后调节自车反射亮度，保持灯具自发光。 |
+| V6.0 | 集成原生 720p 实时预设、交互回放和评估流程。快速模式也用 1280×720 绘制环境。30 Hz 为显示目标，输入、建图与物体更新仍为 10 Hz。 |
+
+#### 运行和对照
+
+需要启用 WITH_FREE_VIEW 和 WITH_DEPTH_TRT 并备好相机、占据、检测及深度模型。下列命令在项目根目录执行。直接启动 C++ 预设使用 scene-0103，默认打开窗口并写入 build/out/reality-v6-live/view.mp4。若仅观看，先在预设副本中把 video_path_3d 设为空字符串。F 跟车，T 俯视，O 环绕，空格暂停，Esc 退出。
+
+~~~bash
+export CPATH=/usr/local/cuda-12.6/include:$CPATH
+cmake --build build -j4 --target lidar_app test_free_view
+(cd build && ./test_free_view)
+(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v6_realtime.json)
+~~~
+
+Python 脚本调用同一 C++ 可执行文件。快速预设使用 294 深度引擎、CPU 基础解码器、CUDA 光栅化和局部场景缓存，省去全局地图导出。完整预设保留全局地图与 GPU 基础解码器。--hd 使用 518 引擎和原生 1920×1080 输出。选择 CPU 绘制时沿用原有合成路径，缺少 CUDA 常驻合成步骤，画面和性能可能不同。
+
+~~~bash
+scene=output/continuous-80uodd3r/aligned/scene-0796
+out=$(mktemp -d)
+tools=tools/visualization
+python3 "$tools/replay_reality.py" "$scene" --version 60 --fast --out "$out/live"
+python3 "$tools/summarize_reality.py" "$out/live"
+for ver in 50 60; do
+    python3 "$tools/replay_reality.py" "$scene" --version "$ver" --native --matched --export-depth-stride 4 --out "$out/$ver"
+done
+python3 "$tools/compare_surface.py" "$scene" "$out/50/depth" "$out/60/depth" "$out/depth.json" --stride 4
+python3 "$tools/validate_views.py" "$scene" "$out/views.json" --baseline "$out/50/depth" --candidate "$out/60/depth" --stride 4
+python3 "$tools/compare_reality.py" "$out/50/view.mp4" "$out/60/view.mp4" "$out/quality.json" --frames 196
+python3 "$tools/summarize_reality.py" "$out/50" "$out/60"
+~~~
+
+- --matched 每组输入只画一次，固定机位与帧号，适合画质对比。--fast 配合 --native 可使 V5.0 和 V6.0 都在原生 720p 比较。实时时序要单独跑，去掉 --matched 和深度导出。记录实际 render_hz、missed 和首次输出的 ReplayLatency，后者从回放分发算到写出，包含启用的编码，不含传感器采集和屏幕扫描。
+- compare_surface.py 用下一次激光扫描投回当前相机，计算两版都覆盖的 3 至 35 米目标上的光轴深度误差。validate_views.py 另将源图和预测深度投到严格晚于输入的下一组相机，排除复用目标帧，比较共同可见区域的 RGB 和全目标惩罚误差。两者都在显示合成前取样，动态物体和位姿误差会影响结果。
+- SurfaceResolve 的 missing 包含天空等无几何支持的像素。missing + bracketed 表示经历史重投影、尚未做短跨度插值时的缺失。再加 reprojected 即合并当前和选定历史相机曲面后的缺失。sky 是仅用颜色恢复的子集。V5.0 的 Disocclusion.missing 计在仅补色之前。屏幕补洞改善与源深度精度要分别报告。
+- compare_reality.py 衡量最终视频的光流补偿灰度误差及路侧梯度。运动、遮挡、纹理模糊和编码都会改变分数。虚拟机位缺乏同步实拍参考，不能用这些指标推断照片级还原精度。
+
+### RealityView V4.2 至 V5.0
+
+指定 --version 50 可复现 V5.0。此阶段可选版本包括 41、42、43、44、45、50 和更早的有效版本。以上阶段按顺序累积。输入需要相机标定、连续位姿、同步六路相机和点云。所有新增计算在显示分支内，不修改感知、占据、规划和车辆控制输出。
+
+#### 快速启动
+
+在项目根目录和已配置的 WITH_FREE_VIEW 构建环境运行。直接运行 C++ 预设会打开 scene-0103 的交互窗口，将画面写入 build/out/reality-v5-live/view.mp4。重复使用同一输出路径会覆盖旧录像。F 跟车，T 俯视，O 环绕，空格暂停显示，Esc 退出。仅观看时可以将配置内 video_path_3d 置为空字符串。
+
+~~~bash
+export CPATH=/usr/local/cuda-12.6/include:$CPATH
+cmake --build build -j4 --target lidar_app test_free_view
+(cd build && ./test_free_view)
+(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v5_realtime.json)
+~~~
+
+Python 生成配置、调用同一 C++ 程序并汇总结果。逐版测试可使用如下命令，每次输出到新目录。快速模式使用 294 深度引擎、640×360 环境图、原生 1280×720 自车、CPU 基础解码器和 CUDA 光栅化。自适应相机更新目标为每秒 30 次，输入每秒 10 组。实际吞吐量和视频文件的编码帧率分别统计。
+
+~~~bash
+scene=output/continuous-80uodd3r/aligned/scene-0796
+out=$(mktemp -d)
+for ver in 41 42 43 44 45 50; do
+    python3 tools/visualization/replay_reality.py "$scene" --version "$ver" --fast --out "$out/$ver"
+done
+python3 tools/visualization/summarize_reality.py "$out"/{41,42,43,44,45,50}
+python3 tools/visualization/replay_reality.py "$scene" --version 50 --hd --matched --out "$out/hd"
+~~~
+
+#### 各阶段的实现
+
+| 版本 | 生效范围和校验方法 |
+| --- | --- |
+| V4.2 | 六路相机先各自完成雷达约束，再使用同一批只读深度网格。将 2 至 35 米范围内的光线投影到重叠相机，双线性采样逆深度，检查四邻域、颜色和 3 像素内的回投误差。只合并相互支持的观测，联合修正跳过当前雷达直接命中的位置。 |
+| V4.3 | 对车辆类别的跟踪实例，在各自局部坐标系内对约 24 厘米邻域拟合切平面。至少需要五点和两次雷达点支持。排除共线和大残差区域。仅推断点允许沿法线移动，上限 3.5 厘米。失败时保留原有车辆近似形状。VehicleFit 统计采用局部拟合的高斯数。 |
+| V4.4 | 图集校正限定在 0.8 秒和 3.5 米以内，九点采样至少五点支持。每个通道调整最多 7 级。若当前连续静态观测证明旧位置处于空闲空间，淘汰旧纹理。遮挡补色增加双视角一致性检查，扩大搜索范围的像素必须通过两个不同来源的深度与颜色校验。paired 统计双视角确认，extended 是其中扩大搜索的部分。颜色不回写到深度或历史。 |
+| V4.5 | CUDA 在每个输出流独立保留两组颜色和深度缓冲，跨帧重投影、动态遮罩和深度边界检查合并到一个核。没有 CUDA 渲染时使用 CPU 参考实现。仍有主机与显存之间的传输，CUDA 运行时失败会报错。 |
+| V5.0 | 保留 image_decoder.json 的多视角高斯预测，并在各相机增加一个 12 输入、8 隐藏单元、4 输出的小网络。用后续到达的真实 RGB-D 观测更新两层权重，校正静态高斯的 RGB 和透明度。预测依赖之前的观测，当前图像只给过去的预测评分。网络不改变高斯位置，不能生成未观测的背面。 |
+
+每个相机最多保留 768 个上一帧样本，要求有雷达邻域支持，用输出点的世界坐标投影到下一帧。动态区域、深度冲突、强颜色变化不参与学习。每批至少 16 个匹配才更新，单通道最多修正 9 级，透明度最多衰减 12%。位姿无效、序列跳变、时间戳回退或间隔超过 750 毫秒等情况会清空学习状态。在线权重只在内存中存在，不修改原训练文件。
+
+#### 对照评估
+
+使用已安装 NumPy 和 OpenCV 的 Python 环境。需要足够的临时空间，导出深度和局部地图会影响耗时。--matched 关闭显示插值，按输入一对一输出，供画面对照。--hd 采用 518 深度模型，视频为 1080p。--native 采用原生 720p 环境。单独测速时不要启用 --matched 或 --export-depth-stride。
+
+~~~bash
+scene=output/continuous-80uodd3r/aligned/scene-0796
+out=$(mktemp -d)
+for ver in 41 50; do
+    python3 tools/visualization/replay_reality.py "$scene" --version "$ver" --native --matched --export-depth-stride 4 --out "$out/$ver"
+done
+OPENBLAS_NUM_THREADS=1 python3 tools/visualization/compare_surface.py "$scene" "$out/41/depth" "$out/50/depth" "$out/depth.json" --stride 4
+python3 tools/visualization/compare_reality.py "$out/41/view.mp4" "$out/50/view.mp4" "$out/quality.json" --frames 196
+python3 tools/visualization/summarize_reality.py "$out/41" "$out/50"
+~~~
+
+scene-1077 使用 --fast 代替 --native，并将 --frames 改成 200。深度参考详见下节。overlap 子集要求同一未来雷达点在至少两个相机的 4×4 区域中均为最近回波。OnlineRadiance 中 base_l1 和 online_l1 是同一批匹配样本在学习前后两个预测分支的通道平均绝对误差之和。两个分支都在观测目标到达前给出预测。汇总时分别除以 matched 总数。adapted 计入预算抽样前的高斯候选，不能换算为最终屏幕像素。RGB 误差仅衡量可匹配区域的外观预测。最终视频另用 compare_reality.py 评估，光流和清晰度指标都不能代替真实目标视角参考。
+
+### RealityView V4.1
+
+复现 V4.1 时传入 --version 41。--version 40 仍保留 V4.0 的算法和权重。V4.1 与 V4.0 共用 image_decoder.json，改动限于显示分支和回放诊断，未重新训练模型。
+
+在项目根目录构建并启动 C++ 交互窗口。下面的预设播放仓库自带的 scene-0103，按 Esc 退出，F 跟车，T 俯视，O 环绕。重复运行同一预设会重写 build/out/reality-v41-live/view.mp4。
+
+~~~bash
+export CPATH=/usr/local/cuda-12.6/include:$CPATH
+cmake --build build -j4 --target lidar_app test_free_view
+(cd build && ./test_free_view)
+(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v41_realtime.json)
+~~~
+
+#### 算法变化
+
+* 在每个相机的逆深度网格上，沿横纵两个方向查找当前扫描的成对回波。只在深度连续、颜色相容且中间没有前景冲突的区间插值。用同一局部表面上的支持点修正相邻光线，当前雷达优先于历史。新加入的历史修正需要其他测量支持，最近前景可阻止历史穿透。低置信度的孤立点不会在新分支中单独扩散。
+* 显示滤波在孤立噪点和两侧连续的窄结构之间做区分。历史重投影使用只读的原深度，避免行扫描顺序和工作线程边界影响判定。部分穿越相机近裁剪面的跟踪框按面裁剪，继续遮挡背景。
+* 对仍然缺深度的像素，从相互支持的邻接光线估计候选深度。利用原始标定逆向查询最多四个历史视角的原图。只有源视角四个相邻深度与投影一致、颜色相容且源和目标不在动态遮罩内时才采用历史颜色。此步不产生新几何，天空或车辆覆盖可替换这些颜色。没有合格观测时继续使用原有补色。
+* 时间滤波对连续同一表面提高历史权重，对遮挡边界降低权重。这里没有逐点扫描时间戳校正、物体背面生成或全场景神经重建。
+
+#### 重现深度和画面对比
+
+使用提供 NumPy 和 OpenCV 的 Python 运行。每个输出目录必须是新的。诊断开关会写入较多中间文件，实时测速时应去掉。路径由运行命令打印。
+
+~~~bash
+scene=output/continuous-80uodd3r/aligned/scene-0796
+out=$(mktemp -d)
+for ver in 40 41; do
+    python3 tools/visualization/replay_reality.py "$scene" --version "$ver" --native --matched --export-depth-stride 4 --out "$out/$ver"
+done
+OPENBLAS_NUM_THREADS=1 python3 tools/visualization/compare_surface.py "$scene" "$out/40/depth" "$out/41/depth" "$out/depth.json" --stride 4
+python3 tools/visualization/compare_reality.py "$out/40/view.mp4" "$out/41/view.mp4" "$out/quality.json"
+python3 tools/visualization/replay_reality.py "$scene" --version 41 --fast
+python3 tools/visualization/replay_reality.py "$scene" --version 41 --hd --matched
+~~~
+
+--export-depth-stride 4 在语义分层后、显示重投影前每四组输入导出一次源相机光轴深度，单位为米。文件名为六位帧号加 .bin，格式为小端 float32。当前离线评估工具对应六路 1600×900 的源图，读取顺序为清单相机、225 行、400 列。对比工具把下一帧雷达按自车位姿变换到当前相机，取每个 4×4 像素区域最近的有效回波，在 3 至 35 米范围评估。深度边缘由下一帧雷达定义，结果不依赖被测算法选取的掩膜。若下一帧雷达时间戳没有晚于当前全部相机，则两版同时排除这组样本，报告在 skipped_nonfuture 字段列出。两版共同有效区域统计绝对误差，同时输出把缺失按 1 米计、误差截断至 1 米的固定区域统计。运动物体、位姿误差、遮挡改变都会影响这个参考。重叠相机可能观测相同点。最终画面另用同视角视频比较，光流补偿后误差和边缘强度仅供参考。逐帧模式没有显示插值。
+
+### RealityView V3.1 至 V4.0
+
+如需复现 V4.0 请传入 --version 40，V3.0 使用 --version 30。原有 V2、V3 配置可独立运行。所有重建增强都仅用于显示。未更改感知、决策和控制算法。
+
+#### 本机运行
+
+WSL 项目位于 /home/sevnce/project/lidar_detection_pipeline。需要已有的 CUDA、TensorRT、OpenCV、Assimp、标定和引擎文件。沿用当前 Release 构建及 WITH_FREE_VIEW、WITH_DEPTH_TRT、WITH_PLANNER 等选项。升级源码后请重新构建。训练依赖与 C++ 运行环境分开。
+
+~~~bash
+cd /home/sevnce/project/lidar_detection_pipeline
+export CPATH=/usr/local/cuda-12.6/include:$CPATH
+cmake --build build -j4 --target lidar_app test_free_view
+(cd build && ./test_free_view)
+(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v4_realtime.json)
+~~~
+
+原生实时配置默认使用 scene-0103 和 294 深度模型，输出在 build/out/reality-v4-live/view.mp4。需有图形环境，Esc 退出，空格暂停显示，F 跟车，T 俯视，O 环绕。无显示服务时保留录像输出。重复使用相同配置会重写录像。完整建图配置为 pipeline_reality_v4.json，另有 pipeline_reality_v31_realtime.json 用来复现自适应延迟初版。
+
+~~~bash
+scene=output/continuous-80uodd3r/aligned/scene-0796
+python3 tools/visualization/replay_reality.py "$scene" --version 40 --fast
+python3 tools/visualization/replay_reality.py "$scene" --version 40 --fast --native
+python3 tools/visualization/replay_reality.py "$scene" --version 40 --native --atomic
+python3 tools/visualization/replay_reality.py "$scene" --version 40 --hd --matched
+~~~
+
+Python 只配置并启动 C++。无参数选择 scene-0103，--out 指定新的输出目录，默认每次创建临时目录。--fast 使用 640×360 环境和原生 720p 自车，跳过持久化建图。V4 允许 --fast --native 保留 1280×720 环境。完整建图默认使用 800×450 环境，--native 和 --hd 分别使用原生 720p 和 1080p。--matched 为逐帧输出，10 FPS 编码，禁用显示插值。使用 --version 31、32、33、34、35、40 切换对应阶段。
+
+| 阶段 | 实现和边界 |
+| --- | --- |
+| V3.1 | 使用两个不可变场景快照，根据输入到达年龄调整显示延迟。自适应配置上限 145 ms 仅约束目标缓冲量。相邻帧连续且位姿稳定时，虚拟相机按最近速度短时外推，至多 85 ms，不预测新目标观测。保留原地图分支的异步更新。 |
+| V3.2 | 当前激光雷达、历史采样、单目深度和相邻视角在逆深度空间结合。按颜色边缘、几何残差及前后遮挡门控。仅用同一表面两侧的当前点填补深度缺失。相机投影使用清单提供的矩阵，数据准备脚本可按相机曝光时位姿对齐。点云没有逐点时间戳，未增加逐点去畸变。 |
+| V3.3 | 用重叠区域估计平滑的通道增益，最大调整 9%。按世界坐标缓存纹理和深度，选取 28×28 像素静态块，图集刷新间隔至少 250 ms，重建时淘汰超过 3.6 秒的块。仅位于内存，切换序列时清空。 |
+| V3.4 | 按跟踪 ID 维护对象局部观测，速度残差和类别变化可触发重置。拒绝重叠归属，近处遮挡时隐藏旧样本，两次自由空间冲突后删除。短时缺失只保留缓存，不绘制失踪目标。没有人体关节模型或遮挡背面生成。 |
+| V3.5 | 多视角编码、有效视角池化和融合层合并到一个 CUDA 内核。独立流和模型显存可复用。可选 8×8 像素分块渲染，按源索引稳定排序，超过 256 项的块使用原子累加。超过 100 万点或 32768 块时走原路径。记录分阶段 CUDA 事件。 |
+| V4.0 | 同帧六路图像就绪后，深度可以提前与融合及跟踪并行处理。静态高斯预测和实例、图集计算并行，合成前汇合。基于 V3 权重，联合渲染静态高斯并以未来视图 RGB、图像梯度、激光雷达深度和覆盖约束更新全部预测层。 |
+
+V4 快速模式选择 CPU 神经预测和原有 CUDA 光栅化。完整模式选择 CUDA 神经预测和分块渲染。--gpu-decoder / --cpu-decoder 与 --tiled / --atomic 可分别覆盖。原生 720p 推荐在本机先试 --atomic。分块和 GPU 解码的收益依赖样本数、分辨率和传输开销。输入仍从录制文件回放，完整流水线含 CPU 道路、纹理、对象、补色和 OpenCV 窗口处理，未实现全显存零拷贝或 CUDA/OpenGL 互操作。
+
+#### 图像监督训练与独立验证
+
+在仓库根目录用提供 PyTorch、OpenCV、NumPy 的 Python 环境运行。--capture-images 导出 V3.5 的全量静态候选，行格式沿用下节的 72 个 float32。与旧 --capture-scene 抽样不同。训练使用相邻时刻的配准，目标帧图像和雷达只作为监督。数据量较大，请给临时目录预留空间。
+
+~~~bash
+a=output/continuous-80uodd3r/aligned/scene-1077
+b=data/replay/fusion/scene-0103
+c=output/continuous-80uodd3r/aligned/scene-0796
+dir=$(mktemp -d)
+for scene in "$a" "$b" "$c"; do
+    python3 tools/visualization/replay_reality.py "$scene" --fast --matched --capture-images --out "$dir/$(basename "$scene")"
+done
+export OPENBLAS_NUM_THREADS=1
+python3 tools/visualization/train_images.py --pair "$a" "$dir/scene-1077/observations.bin" --pair "$b" "$dir/scene-0103/observations.bin" --stride 3 --epochs 3 --output "$dir/image_decoder.json"
+for model in assets/reality/multiview.json "$dir/image_decoder.json"; do
+    python3 tools/visualization/train_images.py --pair "$c" "$dir/scene-0796/observations.bin" --stride 4 --evaluate --initial "$model"
+done
+python3 tests/unit/visualization/test_scene_images.py
+~~~
+
+图像级训练在四分之一宽高的目标视图上计算。所有可见静态候选按深度进行逐像素前向透明度合成，每个高斯限制 7×7 像素支持域。在固定投影掩膜内计算损失，离散排序和覆盖索引不可微。保持 V3 网络结构与推理参数边界。训练渲染器和在线深度门控混合渲染器使用不同可见性规则。没有联合训练深度引擎、动态实例、自车或后期合成。
+
+两个训练序列按时间段拆分，排除跨分割线帧对。共 384 个训练视图、90 个验证视图。scene-0796 的 294 个目标视图独立评估，静态支持域平均覆盖 30.36%。以相同 V3.5 特征比较 V3 与 V4 权重，掩膜内 RGB MAE 由 0.06594 降至 0.06286，PSNR 由 20.24 增至 20.51 dB。这组数字不能代表完整视频质量。对比最终输出时，使用相同场景的两份 --native --matched 视频运行下列命令。
+
+~~~bash
+python3 tools/visualization/compare_reality.py v3.mp4 v4.mp4 quality.json
+~~~
+
+[FreeView] 给出实际地图与显示速率、插值次数和未赶上的显示时隙。[DisplayLag] 记录外推次数。[ReplayLatency] 只统计每个实际显示的快照首次写出，涵盖文件源分发至编码写入，不含传感器采集和物理显示延迟。上游和建图可重叠，[SceneCosts] 的并行分支不能相加。[RenderCost] 只测主视角 CUDA 流，不含历史重投影和 CPU 合成。[DecodeGPU] 仅测神经网络内核。
+
+### RealityView V2.1 至 V3.0
+
+复现 V3.0 时请使用 --version 30。原有 pipeline_reality_view.json 仍为 V2.0，新增的 pipeline_reality_v3.json 使用独立的数据库和输出目录。优先使用以下命令，脚本会为每次运行创建独立目录。依赖和构建方法见下方 V2.0 小节。
+
+~~~bash
+scene=output/continuous-80uodd3r/aligned/scene-0796
+python3 tools/visualization/replay_reality.py "$scene" --version 30 --fast
+python3 tools/visualization/replay_reality.py "$scene" --version 30 --native --matched
+python3 tools/visualization/replay_reality.py "$scene" --version 30 --hd --matched
+~~~
+
+| 模式 | 环境与输出 | 处理内容 |
+| --- | --- | --- |
+| --fast | 640×360 → 1280×720 | 保留六路、实时深度、短时多帧几何、优选视角、动态对象和神经高斯。此回放配置移除 static_cloud、rolling 和相应的地图持久化，关闭旧的三帧稀疏补色。 |
+| 默认 | 800×450 → 1280×720 | 保留持久化建图、历史纹理和原有稀疏补色。 |
+| --native | 1280×720 | 全分辨率渲染。 |
+| --hd | 1920×1080 | 使用 518 深度引擎，全分辨率渲染。 |
+| --depth518 | 保留当前输出尺寸 | 单独测试 518 深度引擎。 |
+
+--matched 禁用显示插值，按每组输入输出一帧，文件按 10 FPS 播放。仅此模式适合相同帧号逐帧比对。普通模式目标为 30 FPS，实际速度请查日志的 render_hz 和 missed。时间统计从文件源分发至该快照首次写出，不包含传感器采集、显示器和车辆通信。实车还需独立测量时间同步与延迟。
+
+| --version | 具体实现 |
+| --- | --- |
+| 21 | ViewHistory 保存最多 16 组、最长 2 秒的六路静态网格，按虚拟相机位置、方向和视角差异选至多 2 路重投影。先剔除源视角跟踪框，再按目标视角跟踪遮挡和深度一致性拒绝伪影。定位退化、跳帧、重置和时间异常清空缓存。 |
+| 22 | ScanWindow 将最近 20 帧、至多 2 秒的雷达采样转换到世界坐标再转回当前坐标。每帧最多取 3000 个历史候选，当前扫描保留全量。按 10、30、60 米分段使用 2.5、5、10、20 厘米体素。动态框在入库和查询时都排除。基于有界哈希表做近似去重，当前雷达优先。 |
+| 23 | 几何网格保持原图四分之一宽高。CPU 与 CUDA 根据齐次坐标进行透视校正，在原图上双线性取色，避免把低分辨率网格的顶点颜色当作唯一纹理。 |
+| 24 | 增加 fusion → map 同帧输入。把融合语义体素投影到深度网格，区分路面、建筑、路边地面、植被、细杆和交通参与者。天空由上边界连通的亮色远景近似提取，仅做旋转采样。类别受占用网格分辨率和上游标签限制，不是独立的像素分割网络。 |
+| 25 | 每个跟踪 ID 独立缓存局部观测，雷达优先，再加入框内靠近表面的语义 RGB-D 样本。车辆、行人、骑手各自重建有方向的高斯，以当前跟踪框位姿放回世界坐标，按实例所有权和场景深度合成。没有可靠观测时保留空洞补色。没有为每个外部目标猜测车型、纹理或遮挡背面。 |
+| 30 | 新模型取代 V2 的三参数预测头。共享编码器接收参考相机、重叠相机和最多两个历史时刻的颜色、邻域梯度、视线与深度误差。有效视角按均值和最大值汇聚，结合 16 维几何描述，预测中心偏移、法线旋转、切向尺度、厚度、透明度与 RGB。轴对称椭球由法向确定朝向。GPU 投影后与当前纹理、道路和实例合成。 |
+
+新增几何只进入显示分支。V3.0 在几何锚点处进行前馈预测，采用局部可微高斯投影训练，保留实测几何和纹理合成。没有对整幅图像的完整遮挡排序和所有高斯进行联合反向传播。低纹理、遮挡、动态目标跟踪丢失以及与原相机相距较大的视角仍可能有错位。历史层以当前地图快照为单位更新，显示插值不会合成新的交通目标观测。
+
+#### 重训与校验
+
+~~~bash
+train=output/continuous-80uodd3r/aligned/scene-1077
+work=$(mktemp -d)
+python3 tools/visualization/replay_reality.py "$train" --capture-scene --matched --out "$work/capture"
+OPENBLAS_NUM_THREADS=1 python3 tools/visualization/train_scene.py \
+    "$train" "$work/capture/observations.bin" "$work/multiview.json"
+~~~
+
+训练环境需要 PyTorch、NumPy 和 OpenCV。文件为每行 72 个 float32，前 8 个字段为帧号、相机号、世界 XYZ 和参考 RGB，接着为 16 个几何描述量以及 4 组各 12 个观测量。未来一帧只用于训练监督。训练数据应使用连续编号、配准后的相机、雷达和外部位姿。将新权重路径填入 V3 配置中的 gaussian_network。CPU 推理在模型加载时使用导出的真实样本自检，若与 PyTorch 输出的逐通道绝对差达到 0.0001 则拒绝启动。渲染阶段不需要 PyTorch。
+
+随仓库模型采用 scene-1077 前 80% 时段训练、后 20% 验证，排除跨分界帧对。训练 280344 个样本，验证 83893 个。prior 是固定初始参数，single 是禁用额外视角的同一网络，仍含几何与历史统计量。multiview 为完整输入。损失仅比较局部投影、颜色和深度目标，不能解释为视频画质提升百分比。scene-0796 未用于拟合权重。
+
 ### RealityView V2.0 回放与训练
 
 默认示例依赖已有的 CUDA、TensorRT 引擎、外部位姿、相机标定和六路同步图像。车模由仓库自带脚本生成，需安装 Assimp 开发库并重新配置 CMake。找不到 Assimp 时仍可使用未指定车模的旧配置。若构建目录在 CUDA 头文件进入 CPATH 的环境中创建，重建时也应保留对应的 CPATH。当前机器使用以下命令。
@@ -190,8 +449,8 @@ cmake -S . -B build
 cmake --build build -j4 --target lidar_app test_free_view
 (cd build && ./test_free_view)
 scene=output/continuous-80uodd3r/aligned/scene-0796
-python3 tools/visualization/replay_reality.py "$scene"
-python3 tools/visualization/replay_reality.py "$scene" --native
+python3 tools/visualization/replay_reality.py "$scene" --version 20
+python3 tools/visualization/replay_reality.py "$scene" --version 20 --native
 ~~~
 
 脚本每次创建新临时目录，打印目录位置，保存 run.json、run.log、view.mp4 和 map.sqlite3。可通过 --out 指定一个尚不存在的输出目录。省略场景参数时读取 scene-0103。--native 让全画面按 1280×720 渲染。--matched 对每个输入帧只写一帧，使用 10 FPS 编码，适合比较同一帧。用 --version 10、15、20 分别运行，保持 --native --matched 和场景相同。--matched 模式不能用于估算实时吞吐。

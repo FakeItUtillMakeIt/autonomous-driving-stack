@@ -8,8 +8,9 @@
 namespace lidar_core::nodes::view {
 // Fixed-size, CPU inference only. Model output never enters measured geometry.
 class GaussianHead {
+    friend class SceneDecoder;
     template<int I,int O> struct Layer {
-        float weight[O][I]{},bias[O]{};
+        float weight[I][O]{},bias[O]{};
         void read(const nlohmann::json& data) {
             const auto& w=data.at("weight");
             const auto& b=data.at("bias");
@@ -22,16 +23,14 @@ class GaussianHead {
             for (int j=0;j<O;++j) {
                 if (w.at(j).size()!=I) throw std::invalid_argument("Bad Gaussian input shape");
                 bias[j]=number(b.at(j));
-                for (int k=0;k<I;++k) weight[j][k]=number(w.at(j).at(k));
+                for (int k=0;k<I;++k) weight[k][j]=number(w.at(j).at(k));
             }
         }
         std::array<float,O> operator()(const float* in) const {
             std::array<float,O> out;
-            for (int j=0;j<O;++j) {
-                float v=bias[j];
-                for (int k=0;k<I;++k) v+=weight[j][k]*in[k];
-                out[j]=v;
-            }
+            std::copy_n(bias,O,out.begin());
+            for (int k=0;k<I;++k) for (int j=0;j<O;++j)
+                out[j]+=weight[k][j]*in[k];
             return out;
         }
     };

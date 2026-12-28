@@ -13,13 +13,34 @@ ROOT = Path(__file__).resolve().parents[2]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", nargs="?", type=Path, default=ROOT/"data/replay/fusion/scene-0103")
-    parser.add_argument("--version", choices=(10,11,12,13,14,15,20), type=int, default=20)
+    parser.add_argument("--version", choices=(10,11,12,13,14,15,20,21,22,23,24,25,30,31,32,33,34,35,40,41,42,43,44,45,50,51,52,53,54,55,56,57,58,59,60), type=int, default=60)
     parser.add_argument("--native", action="store_true", help="Render the entire scene at 1280x720")
+    parser.add_argument("--fast", action="store_true",
+                        help="Skip persistent map export and its visualization layer")
+    parser.add_argument("--depth518", action="store_true", help="Use the larger depth engine")
+    parser.add_argument("--hd", action="store_true", help="Native 1080p with 518 depth")
     parser.add_argument("--matched", action="store_true", help="One output per input, no interpolation")
     parser.add_argument("--capture", action="store_true", help="Export training samples using V1.2")
+    parser.add_argument("--capture-scene", action="store_true", help="Export multi-view samples from V2.5")
     parser.add_argument("--out", type=Path, help="New directory only, defaults to a temporary directory")
+    parser.add_argument("--capture-images", action="store_true", help="Export full V3.5 anchors for image supervision")
+    raster=parser.add_mutually_exclusive_group()
+    raster.add_argument("--atomic", action="store_true", help="Use original CUDA rasterizer")
+    raster.add_argument("--tiled", action="store_true", help="Use V3.5+ tile bins")
+    parser.add_argument("--gpu-decoder", action="store_true", help="Use V3.5+ CUDA decoder")
+    parser.add_argument("--cpu-decoder", action="store_true", help="Use reference CPU neural predictions")
+    parser.add_argument("--export-depth-stride", type=int, metavar="N",
+                        help="Save final six camera Z grids every N frames for independent scoring")
     args = parser.parse_args()
-    version = 12 if args.capture else args.version
+    if args.export_depth_stride is not None and args.export_depth_stride<1:
+        parser.error("--export-depth-stride must be positive")
+    if sum((args.capture,args.capture_scene,args.capture_images))>1:
+        parser.error("Select one training export")
+    version = 12 if args.capture else 25 if args.capture_scene else 35 if args.capture_images else args.version
+    if args.cpu_decoder and args.gpu_decoder:
+        parser.error("Select one decoder")
+    if version<35 and (args.tiled or args.gpu_decoder):
+        parser.error("Tile and GPU decoder options require V3.5+")
     scene = args.scene.resolve()
     manifest = scene/"cameras.json"
     frames = json.loads(manifest.read_text())["frames"]
@@ -33,7 +54,12 @@ def main():
     else:
         dest=Path(tempfile.mkdtemp(prefix="reality-"))
     print(dest, flush=True)
-    config=json.loads((ROOT/"config/visualization/pipeline_reality_view.json").read_text())
+    preset="pipeline_reality_v3.json" if version>=30 else "pipeline_reality_view.json"
+    if version>=40:
+        preset="pipeline_reality_v4.json"
+    config=json.loads((ROOT/"config/visualization"/preset).read_text())
+    if version>=41:
+        config["pipeline"]["id"]=f"reality_v{version}"
     by_id={n["id"]:n["params"] for n in config["nodes"]}
     for p in by_id.values():
         for key,val in list(p.items()):
@@ -45,9 +71,21 @@ def main():
     by_id["pose_estimator"]["pose_file"]=str(scene/"poses.csv")
     by_id["rolling"].update(map_frame=scene.name+"/lidar-0",global_map_path=str(dest/"map.sqlite3"))
     m,v=by_id["map"],by_id["map_vis"]
+    if args.export_depth_stride:
+        m.update(surface_dump_dir=str(dest/"depth"),surface_dump_stride=args.export_depth_stride)
     m.update(reality_version=version,input_paced=version>=15)
+    if 24<=version<=25:
+        config["edges"].append({"from":"fusion","to":"map"})
+    if args.depth518 or args.hd:
+        m["depth_engine"]=str(ROOT/"model/depth_anything_v2/depth_v2_small_518.plan")
     if version<20:
         m.pop("gaussian_network")
+    if args.atomic:
+        m["tiled_raster"]=False
+    if args.cpu_decoder:
+        m["gpu_decoder"]=False
+    if args.capture_scene or args.capture_images:
+        m["multiview_training_file"]=str(dest/"observations.bin")
     if args.capture:
         m["gaussian_training_file"]=str(dest/"samples.bin")
     v.update(view3d_taa=version>=13,view3d_freshness=version>=15,
@@ -60,6 +98,29 @@ def main():
         v.update(view3d_delay_ms=175)
         if not args.native:
             v.update(render3d_width=960,render3d_height=540)
+    if args.fast:
+        if (args.native and version<40) or args.hd or args.depth518 or version<21:
+            parser.error("--fast requires V2.1+ and 294 depth. --fast --native requires V4.")
+        removed={"static_cloud","rolling"}
+        config["nodes"]=[n for n in config["nodes"] if n["id"] not in removed]
+        config["edges"]=[e for e in config["edges"] if not removed.intersection((e["from"],e["to"]))]
+        v.update(view3d_local_map=False,view3d_environment_height=360,view3d_delay_ms=195)
+        m.update(reuse_background=False)
+        if version>=40:
+            # Keep measured low-latency settings in sync with the native preset.
+            m.update(gpu_decoder=False, tiled_raster=False)
+            if args.native or version>=58:
+                v.update(view3d_environment_height=0)
+    if args.gpu_decoder:
+        m["gpu_decoder"]=True
+    if args.tiled:
+        m["tiled_raster"]=True
+    if args.hd:
+        v.update(render3d_width=1920,render3d_height=1080,view3d_environment_height=0)
+    if version>=31 and not args.matched:
+        v.update(view3d_adaptive_delay=True,view3d_delay_ms=145,view3d_history=2)
+    if version>=58:
+        v.update(view3d_delay_ms=103)
     if args.matched:
         v.update(view3d_render_hz=0,video_fps=10)
     (dest/"run.json").write_text(json.dumps(config,indent=2)+"\n")
@@ -70,7 +131,7 @@ def main():
     if "[error]" in text or not (dest/"view.mp4").stat().st_size:
         raise RuntimeError("Inspect "+str(dest/"run.log"))
     inferred=re.findall(r"\[GaussianHead\] frame=(\d+) predicted=(\d+)",text)
-    if version==20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
+    if version>=20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
         raise RuntimeError("Missing Gaussian predictions. Inspect "+str(dest/"run.log"))
     for line in text.splitlines():
         if "[FreeView] maps=" in line:

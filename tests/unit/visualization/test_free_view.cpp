@@ -3,11 +3,18 @@
 #include <filesystem>
 #include <fstream>
 #include "nodes/visualization/gaussian/camera_surface.h"
+#include "nodes/visualization/gaussian/anchor_surface.h"
+#include "nodes/visualization/gaussian/observed_depth.h"
+#include "nodes/visualization/gaussian/joint_depth.h"
 #include "nodes/visualization/gaussian/dense_splats.h"
 #include "nodes/visualization/gaussian/vehicle_texture.h"
+#include "nodes/visualization/gaussian/view_history.h"
+#include "nodes/visualization/gaussian/scan_window.h"
 #include "nodes/visualization/depth/depth_alignment.h"
 #include "nodes/visualization/free_view/controls.h"
 #include "nodes/visualization/free_view/composite.h"
+#include "nodes/visualization/free_view/disocclusion.h"
+#include "nodes/visualization/free_view/scene_light.h"
 #include "nodes/visualization/free_view/scene.h"
 #include "nodes/visualization/free_view/timeline.h"
 #include "nodes/visualization/free_view/local_map.h"
@@ -19,6 +26,177 @@
 namespace lidar_core::nodes::view {
 namespace {
 
+
+
+TEST(FreeView, DisplayLagAndCameraPredictionAreBounded) {
+    using namespace std::chrono;
+    DisplayLag lag;
+    EXPECT_EQ(lag.observe(milliseconds(90),milliseconds(145)),milliseconds(104));
+    EXPECT_EQ(lag.observe(milliseconds(250),milliseconds(145)),milliseconds(110));
+    auto a=std::make_shared<Scene>(),b=std::make_shared<Scene>();
+    a->pose.frame_id=7; b->pose.frame_id=8; b->upload_id=8;
+    b->pose.ego_x=1; b->sample_time=RenderClock::time_point{}+milliseconds(100);
+    History h{a,b};
+    Scene out=*b;
+    EXPECT_TRUE(coastCamera(out,h,b->sample_time+milliseconds(50)));
+    EXPECT_FLOAT_EQ(out.pose.ego_x,1.5f);
+    EXPECT_FLOAT_EQ(b->pose.ego_x,1.f);
+    EXPECT_FALSE(coastCamera(out,h,b->sample_time+milliseconds(90)));
+    b->reset_map=true;
+    EXPECT_FALSE(coastCamera(out,h,b->sample_time+milliseconds(50)));
+}
+
+
+TEST(FreeView, CudaMultiviewBatchParityWithPartialWarpBlock) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    auto path=std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path()/
+        "assets/reality/multiview.json";
+    std::ifstream input(path);
+    auto model=nlohmann::json::parse(input);
+    SceneDecoder network(model);
+    auto device=network.device();
+    DecoderBatch::Row rows[7]{};
+    DecoderBatch::Result out[7]{};
+    auto data=model["check"]["features"].get<std::array<float,64>>();
+    for (int i=0;i<7;++i) {
+        std::copy(data.begin(),data.end(),rows[i].begin()+8);
+        for (int k=0;k<4;++k) rows[i][35+12*k]=i>k;
+    }
+    DecoderBatch batch[]={{rows,out,2},{nullptr,nullptr,0},{rows+2,out+2,5}};
+    for (int run=0;run<2;++run) {
+        EXPECT_GE(device->infer(batch,3),0);
+        for (int i=0;i<7;++i) {
+            auto ref=network.predict(rows[i].data()+8);
+            for (int j=0;j<11;++j) EXPECT_NEAR(ref[j],out[i][j],.0001f);
+        }
+    }
+    DecoderBatch bad{nullptr,out,1};
+    EXPECT_THROW(device->infer(&bad,1),std::invalid_argument);
+}
+
+
+TEST(FreeView, TileRasterMatchesAtomicAndPreservesOverflow) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    MeshView view{};
+    view.width=101; view.height=83; view.focal=70; view.far_plane=40;
+    view.axes[0]=view.axes[4]=view.axes[8]=1;
+    GridVertex grid[4]{};
+    const void* grids[]={grid};
+    TextureInput tx{grids,1,2,2,nullptr,0,0,true};
+    RasterTimings timing{};
+    tx.timings=&timing;
+    cv::Size size(view.width,view.height);
+    cv::Mat3b a(size),b(size);
+    cv::Mat1b ma(size),mb(size);
+    cv::Mat1f za(size),zb(size);
+    for (int count:{13,301}) {
+        Points pts;
+        for (int i=0;i<count;++i)
+            pts.push_back(Splat{.001f*(i%13),.03f,5.f+.02f*(i%3),.09f,uchar(i%250),32,60});
+        tx.tiled=false;
+        ASSERT_TRUE(rasterCuda(pts.data(),pts.size(),view,&tx,0,a.data,za.ptr<float>(),ma.data));
+        tx.tiled=true;
+        ASSERT_TRUE(rasterCuda(pts.data(),pts.size(),view,&tx,0,b.data,zb.ptr<float>(),mb.data));
+        EXPECT_TRUE(timing.tiled);
+        EXPECT_EQ(timing.overflow_tiles>0,count>256);
+        EXPECT_LT(za(41,50),6.f);
+        EXPECT_LE(cv::norm(a,b,cv::NORM_INF),1);
+        EXPECT_EQ(cv::norm(ma,mb,cv::NORM_INF),0);
+        EXPECT_EQ(cv::norm(za,zb,cv::NORM_INF),0);
+    }
+}
+
+
+TEST(FreeView, LaserBracketsRequireMeasuredEndpointsAndImageContinuity) {
+    cv::Mat1f anchors(5,9,0.f);
+    anchors(2,1)=anchors(2,5)=10;
+    cv::Mat1b live=anchors>0;
+    cv::Mat1f inv(5,9,1.f/11.f);
+    cv::Mat3b rgb(5,9,cv::Vec3b::all(60));
+    EXPECT_EQ(anchorSurface(inv,anchors,live,rgb),5u);
+    EXPECT_GT(inv(2,3),1.f/11);
+    EXPECT_LT(inv(2,3),.1f);
+    EXPECT_FLOAT_EQ(inv(1,3),1.f/11);
+    inv.setTo(1.f/11);
+    rgb(2,3)=cv::Vec3b::all(240);
+    EXPECT_EQ(anchorSurface(inv,anchors,live,rgb),2u);
+    EXPECT_FLOAT_EQ(inv(2,3),1.f/11);
+    live(2,5)=0;
+    EXPECT_EQ(anchorSurface(inv,anchors,live,rgb),0u);
+}
+TEST(FreeView, LaserBracketsDoNotGrowAcrossDepthEdges) {
+    cv::Mat1f anchors(9,5,0.f);
+    anchors(1,2)=6; anchors(7,2)=10;
+    cv::Mat1b live=anchors>0;
+    cv::Mat1f inv(9,5,1.f/6.3f);
+    cv::Mat3b rgb(9,5,cv::Vec3b::all(60));
+    EXPECT_EQ(anchorSurface(inv,anchors,live,rgb),0u);
+    anchors(7,2)=6;
+    inv(3,2)=.25f;
+    EXPECT_EQ(anchorSurface(inv,anchors,live,rgb),2u);
+    EXPECT_FLOAT_EQ(inv(3,2),.25f);
+    EXPECT_FLOAT_EQ(inv(4,2),1.f/6.3f);
+}
+
+
+TEST(FreeView, ResidualsNeedSupportAndRespectColourAndRange) {
+    cv::Mat1f anchors(9,9,0.f), inv(9,9,.08f);
+    anchors(3,3)=10;
+    cv::Mat1b live=anchors>0;
+    cv::Mat3b rgb(9,9,cv::Vec3b::all(45));
+    EXPECT_EQ(anchorSurface(inv,anchors,live,rgb),0u);
+    anchors(3,4)=10;
+    live(3,4)=255;
+    rgb(4,3)=cv::Vec3b::all(230);
+    inv(4,4)=.15f;
+    EXPECT_GT(anchorSurface(inv,anchors,live,rgb),2u);
+    EXPECT_GT(inv(2,3),.08f);
+    EXPECT_FLOAT_EQ(inv(4,3),.08f);
+    EXPECT_FLOAT_EQ(inv(4,4),.15f);
+    EXPECT_FLOAT_EQ(inv(8,8),.08f);
+}
+
+
+TEST(FreeView, HistoryRaysPreferSupportedBackgroundAndRejectOneSidedHoles) {
+    cv::Mat1f z(11,11,1.e30f);
+    z(5,4)=4; z(5,8)=15;
+    EXPECT_FALSE(gapRay(z,5,5,4).z);
+    z(8,5)=15;
+    z(4,5)=4;
+    EXPECT_NEAR(gapRay(z,5,5,4).z,15.f,.0001f);
+}
+TEST(FreeView, InverseWarpUsesObservedBgrAndRejectsMaskedSourceAndTarget) {
+    CameraSurfaces s;
+    auto frame=std::make_shared<TextureFrame>();
+    frame->forward={0,0,1};
+    frame->eye={0,0,0};
+    frame->project_rays=cv::Matx33f(16,0,16,0,16,16,0,0,1);
+    frame->pixels=cv::Mat3b(32,32,cv::Vec3b(55,81,90));
+    frame->grid.resize(64);
+    for (auto& p:frame->grid) p.camera_z=10;
+    s.candidates.push_back(frame);
+    cv::Mat1f z(11,11,10.f),mask(11,11,1.e30f);
+    z(5,5)=1.e30f;
+    cv::Mat3b image(11,11,cv::Vec3b(66,70,90));
+    MeshView view{};
+    view.width=view.height=11; view.focal=16;
+    view.axes[0]=view.axes[4]=view.axes[8]=1;
+    auto sample=[&]{return resolveDisocclusions(s,view,z,mask,image);};
+    EXPECT_EQ(sample(),1);
+    EXPECT_EQ(image(5,5),cv::Vec3b(55,81,90));
+    EXPECT_GT(z(5,5),1.e20f);
+    mask(5,5)=7;
+    EXPECT_EQ(sample(),0);
+    mask(5,5)=1.e30f;
+    auto& corner=frame->grid[3*8+3];
+    corner.camera_z=0;
+    EXPECT_EQ(sample(),0);
+    corner.camera_z=7;
+    EXPECT_EQ(sample(),0);
+    corner.camera_z=10;
+    corner.kind=SurfaceVertex::Traffic;
+    EXPECT_EQ(sample(),0);
+}
 
 TEST(FreeView, GaussianHeadShapeAndBoundedCorrections) {
     auto layer=[](int a,int b) {
@@ -125,6 +303,20 @@ TEST(FreeView, DenseSamplesRequireSupportAndRespectBudget) {
     layer=dense.build(surfaces,{cam},{{3,2,5,1}},pose,{},2,5);
     ASSERT_EQ(layer.size(),2u);
     EXPECT_EQ(layer[0].dense_support,1);
+    surfaces.version=50;
+    pose.reset_map=false;
+    ++pose.frame_id;
+    pose.timestamp_ns=100000000;
+    layer=dense.build(surfaces,{cam},{{3,2,5,1}},pose,{},2,5);
+    ASSERT_EQ(layer.size(),2u);
+    EXPECT_GT(layer[0].dense_support,1);
+    for (uint64_t stamp:{900000000,600000000}) {
+        ++pose.frame_id;
+        pose.timestamp_ns=stamp;
+        layer=dense.build(surfaces,{cam},{{3,2,5,1}},pose,{},2,5);
+        ASSERT_EQ(layer.size(),2u);
+        EXPECT_EQ(layer[0].dense_support,1);
+    }
 }
 
 TEST(FreeView, CameraOrbitAndWorldAnchor) {
@@ -374,6 +566,66 @@ core::CameraColorObservation pinhole(const cv::Mat3b& rgb) {
     cam.width=rgb.cols; cam.height=rgb.rows; cam.rgb=rgb.data;
     cam.projection={16,-16,0,0, 16,0,-16,0, 1,0,0,0};
     return cam;
+}
+
+
+TEST(FreeView, DepthGuidesUseLiveReturnsButRejectStaleOrUnobservedHistory) {
+    cv::Mat3b rgb(32,32,cv::Vec3b(32,52,16));
+    const auto cam=pinhole(rgb);
+    const auto pose=core::identityTransform();
+    const core::PointXYZI lidar{5,.78125f,2.03125f,0};  // grid (3,2)
+    cv::Mat1w depth(8,8,ushort(540));
+    const auto measured=buildSurfaces({cam},{lidar},pose,depth,1.84f,true,32);
+    EXPECT_EQ(measured.depth_stats.live,1u);
+    EXPECT_LT(measured.grids[0][19].camera_z,5.15f);
+    EXPECT_GT(measured.grids[0][19].camera_z,5.f);
+    EXPECT_FLOAT_EQ(measured.grids[0][0].camera_z,5.4f);
+    const auto stale=buildSurfaces({cam},{},pose,depth,1.84f,true,32,{lidar});
+    EXPECT_EQ(stale.depth_stats.temporal,0u);
+    depth(2,3)=510;
+    const auto recent=buildSurfaces({cam},{},pose,depth,1.84f,true,32,{lidar});
+    EXPECT_EQ(recent.depth_stats.temporal,1u);
+    EXPECT_LT(recent.grids[0][19].camera_z,5.1f);
+    depth(2,3)=0;
+    const auto missing=buildSurfaces({cam},{},pose,depth,1.84f,true,32,{lidar});
+    EXPECT_EQ(missing.grids[0][19].camera_z,0.f);
+    const auto restored=buildSurfaces({cam},{lidar},pose,depth,1.84f,true,32);
+    EXPECT_EQ(restored.depth_stats.filled,1u);
+    EXPECT_FLOAT_EQ(restored.grids[0][19].camera_z,5.f);
+}
+
+TEST(FreeView, DepthCompletionDoesNotBridgeColourOrDepthEdges) {
+    cv::Mat3b rgb(32,32,cv::Vec3b(32,52,16));
+    const auto cam=pinhole(rgb);
+    cv::Mat1w depth(8,8,ushort(500));
+    depth(2,3)=0;
+    std::vector<core::PointXYZI> hits{{5,2.03125f,2.03125f,0},{5,-.46875f,2.03125f,0}};
+    auto fill=[&] { return buildSurfaces({cam},hits,core::identityTransform(),depth,1.84f,true,32); };
+    EXPECT_FLOAT_EQ(fill().grids[0][19].camera_z,5.f);
+    hits.back()={10,-.9375f,4.0625f,0};
+    EXPECT_EQ(fill().grids[0][19].camera_z,0.f);
+    hits.back()={5,-.46875f,2.03125f,0};
+    rgb(cv::Rect(12,8,4,4)).setTo(cv::Scalar::all(240));
+    EXPECT_EQ(fill().grids[0][19].camera_z,0.f);
+}
+
+TEST(FreeView, OverlapUsesCameraBaselineAndRejectsOccludingSurface) {
+    cv::Mat3b rgb(32,32,cv::Vec3b(32,52,16));
+    const auto a=pinhole(rgb);
+    auto b=a;
+    b.projection[3]=-16; b.projection[7]=-16; b.projection[11]=-1;
+    cv::Mat1w depth(16,8,ushort(500));
+    auto fuse=[&] {return buildSurfaces({a,b},{},core::identityTransform(),depth,1.84f,true,32);};
+    depth.rowRange(8,16).setTo(410);
+    const auto valid=fuse();
+    EXPECT_GT(valid.depth_stats.cross_view,0u);
+    EXPECT_GT(valid.grids[0][19].camera_z,5.f);
+    EXPECT_LT(valid.grids[0][19].camera_z,5.1f);
+    depth.rowRange(8,16).setTo(250);
+    const auto occluded=fuse();
+    EXPECT_GT(occluded.depth_stats.rejected,0u);
+    EXPECT_EQ(occluded.depth_stats.cross_view,0u);
+    EXPECT_FLOAT_EQ(occluded.grids[0][19].camera_z,5.f);
 }
 
 TEST(FreeView, OnlineDepthAlignsMetricZAndKeepsCameraOrder) {
@@ -857,6 +1109,57 @@ TEST(FreeView, TrackOcclusionRejectsOnlyHiddenMapAndHistory) {
     EXPECT_TRUE(surfaces.occluders.empty());
 }
 
+TEST(FreeView, NarrowVerticalSurfaceRequiresOpposingSupport) {
+    auto camera=exampleCamera();
+    core::TemporalOccupancyPacket pose;
+    CameraSurfaces s;
+    s.version=41; s.grids.emplace_back();
+    cv::Mat1b mask(101,101,uchar(255));
+    cv::Mat1f depth(101,101,20.f);
+    cv::Mat3b image(101,101,cv::Vec3b::all(120));
+    depth.col(50).setTo(6);
+    depth(cv::Rect(26,26,5,5)).setTo(6);
+    composite(camera.world(pose),pose,&s,false,mask,image,depth,nullptr,Layers::Off);
+    EXPECT_FLOAT_EQ(depth(50,50),6);
+    EXPECT_GT(depth(28,28),1.e20f);
+}
+
+TEST(FreeView, PartlyVisibleTrackStillBlocksTheBackground) {
+    auto camera=exampleCamera();
+    core::TemporalOccupancyPacket pose;
+    CameraSurfaces s;
+    s.version=41; s.grids.emplace_back();
+    core::Detection box{};
+    box.track_id=3; box.w=box.l=box.h=2; box.x=-4.2f;
+    s.setOccluders(core::identityTransform(),{box});
+    cv::Mat1b mask(101,101,uchar(255));
+    cv::Mat1f depth(101,101,20.f);
+    cv::Mat3b image(101,101,cv::Vec3b::all(80));
+    composite(camera.world(pose),pose,&s,false,mask,image,depth,nullptr,Layers::Off);
+    EXPECT_GT(depth(50,50),1.e20f);
+    box.x=-8;
+    s.setOccluders(core::identityTransform(),{box});
+    depth.setTo(20);
+    composite(camera.world(pose),pose,&s,false,mask,image,depth,nullptr,Layers::Off);
+    EXPECT_FLOAT_EQ(depth(50,50),20.f);
+}
+
+TEST(FreeView, GuardedHistoryRejectsNewVisibilityAndStrongColourChanges) {
+    TemporalResolve history;
+    MeshView view{8,8,8,100,{}, {1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat img(8,8,CV_8UC3,cv::Scalar::all(120));
+    cv::Mat1f depth(8,8,5.f);
+    depth(2,2)=3;
+    history.resolve(view,img,depth,{},0,0,true);
+    img.setTo(cv::Scalar::all(100));
+    img.at<cv::Vec3b>(5,5)=cv::Vec3b::all(10);
+    depth.setTo(5);
+    history.resolve(view,img,depth,{},1,0,true);
+    EXPECT_EQ(img.at<cv::Vec3b>(2,2)[0],100);
+    EXPECT_EQ(img.at<cv::Vec3b>(5,5)[0],10);
+    EXPECT_GT(img.at<cv::Vec3b>(4,4)[0],img.at<cv::Vec3b>(2,3)[0]);
+}
+
 TEST(FreeView, MixedDepthSplatsAreNotASupportedSurface) {
     auto camera=exampleCamera();
     core::TemporalOccupancyPacket pose;
@@ -1249,6 +1552,303 @@ TEST(FreeView, RealityViewOverlappingCamerasPreserveOcclusion) {
     }
 }
 
+TEST(FreeView, TextureSamplesFullResolutionBgrOnBothPaths) {
+    auto scene=example();
+    auto s=std::make_shared<CameraSurfaces>();
+    s->width=s->height=2; s->reality=true;
+    s->grids.push_back({{{-1,2,2},4,{}},{{-1,-2,2},4,{}},{{-1,2,-2},4,{}},{{-1,-2,-2},4,{}}});
+    s->pixels.emplace_back(8,8);
+    for (int y=0;y<8;++y) for (int x=0;x<8;++x)
+        s->pixels[0](y,x)={uchar(20*x),uchar(10*y),100};
+    scene.surfaces=s;
+    auto cpu=scene.render(exampleCamera(),false);
+    EXPECT_EQ(cpu.at<cv::Vec3b>(50,50),cv::Vec3b(70,35,100));
+    if (cudaAvailable()) {
+        EXPECT_LE(cv::norm(cpu,scene.render(exampleCamera(),true),cv::NORM_INF),2);
+    }
+}
+
+
+TEST(FreeView, StaticAtlasKeepsMeasuredPatchesMasksGuttersAndExpires) {
+    ViewHistory history;
+    CameraSurfaces s;
+    s.version=33;
+    s.width=s.height=8;
+    s.grids.emplace_back(64,SurfaceVertex{{0,0,5},5,{120,90,70},SurfaceVertex::Structure});
+    s.pixels.emplace_back(32,32,cv::Vec3b(120,90,70));
+    core::CameraColorObservation cam;
+    cam.projection={1,0,0,0,0,1,0,0,0,0,1,0};
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    auto update=[&] {
+        pose.timestamp_ns=300000000ULL*(++pose.frame_id);
+        history.update(s,pose,{cam});
+    };
+    update();
+    EXPECT_FALSE(s.atlas);
+    s.grids[0][0].kind=SurfaceVertex::Traffic;
+    s.pixels[0]=cv::Mat3b(32,32,cv::Vec3b(2,3,4));
+    update();
+    ASSERT_TRUE(s.atlas);
+    auto page=s.atlas;
+    EXPECT_EQ(page->pixels(1,1),cv::Vec3b(120,90,70));
+    EXPECT_FLOAT_EQ(page->grid[6].camera_z,5);
+    EXPECT_FLOAT_EQ(page->grid[7].camera_z,0);
+    for (int i=0;i<15;++i) update();
+    EXPECT_FALSE(s.atlas);
+    EXPECT_EQ(page->pixels(1,1),cv::Vec3b(120,90,70));
+    s.grids[0][0].kind=SurfaceVertex::Structure;
+    update();
+    update();
+    ASSERT_TRUE(s.atlas);
+    pose.reset_map=true;
+    update();
+    EXPECT_FALSE(s.atlas);
+}
+
+TEST(FreeView, StaticAtlasBalancesOnlyDepthConsistentOverlap) {
+    core::CameraColorObservation cam;
+    cam.projection={1,0,0,0,0,1,0,0,0,0,1,0};
+    cv::Mat3b left(160,160,cv::Vec3b::all(100)),right(160,160,cv::Vec3b::all(120));
+    for (bool aligned:{true,false}) {
+        CameraSurfaces s;
+        s.width=s.height=40;
+        s.version=33;
+        s.pixels={left,right};
+        s.grids.emplace_back(1600,SurfaceVertex{{0,0,5},5,cv::Vec3b::all(100),SurfaceVertex::Structure});
+        const float z=aligned?5.f:9.f;
+        s.grids.emplace_back(1600,SurfaceVertex{{0,0,z},z,cv::Vec3b::all(120),SurfaceVertex::Structure});
+        ViewHistory history;
+        core::EgoPosePacket pose;
+        pose.valid=true;
+        history.update(s,pose,{cam,cam});
+        EXPECT_EQ(left(0,0)[0],100);
+        EXPECT_EQ(right(0,0)[0],120);
+        EXPECT_EQ(s.pixels[0](0,0)[0]>100,aligned);
+        EXPECT_EQ(s.pixels[1](0,0)[0]<120,aligned);
+    }
+}
+
+
+TEST(FreeView, HistoricalViewsSelectClosestPoseAndReset) {
+    ViewHistory memory;
+    CameraSurfaces s;
+    s.width=s.height=4; s.version=24;
+    s.grids.emplace_back(16,SurfaceVertex{{0,0,5},5,{10,20,30}});
+    s.grids[0][3].kind=SurfaceVertex::Traffic;
+    core::CameraColorObservation cam;
+    cam.projection={1,0,0,0,0,1,0,0,0,0,1,0};
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    for (int i=0;i<21;++i) {
+        pose.frame_id=i;
+        pose.transform[3]=i;
+        pose.timestamp_ns=100000000ULL*i;
+        memory.update(s,pose,{cam});
+    }
+    ASSERT_EQ(s.candidates.size(),16u);
+    const auto pair=s.select({13,0,0},{0,0,1});
+    ASSERT_EQ(pair.size(),2u);
+    EXPECT_FLOAT_EQ(pair.front()->eye[0],13);
+    EXPECT_EQ(pair[0]->grid[3].camera_z,0);
+    EXPECT_EQ(s.grids[0][3].camera_z,5);
+    EXPECT_TRUE(s.select({13,0,0},{0,0,-1}).empty());
+    pose.reset_map=true;
+    memory.update(s,pose,{cam});
+    EXPECT_TRUE(s.candidates.empty());
+}
+
+TEST(FreeView, ScanWindowTransformsRemovesTracksAndExpires) {
+    ScanWindow window;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    core::Detection b{};
+    b.x=10; b.l=b.w=b.h=1;
+    EXPECT_TRUE(window.update({{10,0,0,1},{7,1,0,1},{7,1,0,1}},pose,{b},1.84).empty());
+    pose.transform[3]=1;
+    ++pose.frame_id; pose.timestamp_ns+=100000000;
+    auto cloud=window.update({},pose,{},1.84);
+    ASSERT_EQ(cloud.size(),1u);
+    EXPECT_FLOAT_EQ(cloud[0].x,6);
+    ++pose.frame_id; pose.timestamp_ns+=100000000;
+    b.x=6;b.y=1;
+    EXPECT_TRUE(window.update({},pose,{b},1.84).empty());
+    ++pose.frame_id; pose.timestamp_ns+=3000000000ULL;
+    EXPECT_TRUE(window.update({},pose,{},1.84).empty());
+}
+
+TEST(FreeView, FusedVoxelProjectionLabelsOnlyInBounds) {
+    CameraSurfaces s;
+    s.width=s.height=2;
+    s.grids.push_back({{{.5,.5,.5},4,{}},{{1.5,.5,.5},4,{}},{{.5,1.5,.5},4,{}},{{-.01,.5,.5},4,{}}});
+    core::OccupancyPacket o;
+    o.width=o.height=2; o.depth=1; o.origin_x=o.origin_y=o.origin_z=0;
+    o.voxel_size=1;
+    o.classes={15,13,1,18};
+    core::CameraColorObservation cam;
+    cam.projection={1,0,0,0,0,1,0,0,0,0,1,0};
+    auto counts=s.segment(o,core::identityTransform(),{cam});
+    EXPECT_EQ(counts[SurfaceVertex::Foliage],1u);
+    EXPECT_EQ(counts[SurfaceVertex::Structure],1u);
+    EXPECT_EQ(counts[SurfaceVertex::Traffic],1u);
+    EXPECT_EQ(s.grids[0][3].kind,SurfaceVertex::Default);
+}
+
+
+TEST(FreeView, DynamicRecoveryRequiresConsistentWorldMotionAndLiveBox) {
+    CameraSurfaces s;
+    s.version=34;
+    VehicleTextureMemory memory;
+    core::Detection car{};
+    car.track_id=7; car.w=4; car.l=car.h=2;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    auto step=[&](float x,bool seen,const Points& points) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        // Ego moves 1 m per tick. The moving object's relative X stays fixed.
+        pose.transform[3]=float(pose.frame_id);
+        car.x=x;
+        std::vector<core::Detection> boxes;
+        if (seen) boxes.push_back(car);
+        s.setOccluders(pose.transform,boxes);
+        return memory.update(s,pose,points,5);
+    };
+    step(10,true,{{9,0,0,.06f,80,90,100}});
+    EXPECT_EQ(step(10,true,{}),1u);
+    EXPECT_EQ(step(10,false,{}),0u);
+    EXPECT_TRUE(s.occluders.empty());
+    car.rt=float(CV_PI);
+    EXPECT_EQ(step(10,true,{}),1u);
+    ASSERT_EQ(s.occluders[0].model.size(),1u);
+    EXPECT_NEAR(s.occluders[0].model[0].x,13,.001);
+    // A jump inside the legacy 6 m gate must not transfer old colours.
+    EXPECT_EQ(step(13,true,{}),0u);
+    EXPECT_TRUE(s.occluders[0].model.empty());
+}
+
+TEST(FreeView, DynamicOverlapRejectsAmbiguousSamplesIncludingHistory) {
+    CameraSurfaces s;
+    s.version=34;
+    VehicleTextureMemory memory;
+    core::Detection a{};
+    a.track_id=7; a.x=10; a.w=4; a.l=a.h=2;
+    auto b=a;
+    b.track_id=9; b.x=12;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    auto step=[&](std::vector<core::Detection> boxes,const Points& points) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.setOccluders(pose.transform,boxes);
+        memory.update(s,pose,points,5);
+    };
+    step({a},{{11,0,0,.06f,255,0,0}});
+    step({a,b},{{11,0,0,.06f,0,255,0},{13,0,0,.06f,0,0,255}});
+    EXPECT_TRUE(s.occluders.at(0).model.empty());
+    ASSERT_EQ(s.occluders.at(1).model.size(),1u);
+    EXPECT_EQ(s.occluders[1].model[0].b,255);
+    step({a},{});
+    ASSERT_EQ(s.occluders.at(0).model.size(),1u);
+    EXPECT_EQ(s.occluders[0].model[0].r,255);
+}
+
+TEST(FreeView, DynamicForegroundHidesAndRepeatedFreeSpaceRemovesHistory) {
+    CameraSurfaces s;
+    s.version=34;
+    VehicleTextureMemory memory;
+    core::Detection box{};
+    box.track_id=2; box.x=10; box.w=4; box.l=box.h=2;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    auto step=[&](const Points& points) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.setOccluders(pose.transform,{box});
+        memory.update(s,pose,points,8);
+        return s.occluders[0].model.size();
+    };
+    EXPECT_EQ(step({{9,0,0,.06f,100,0,0}}),1u);
+    EXPECT_EQ(step({{6,0,0,.06f,0,0,0}}),0u);
+    EXPECT_EQ(step({}),1u);
+    EXPECT_EQ(step({{16,0,0,.06f,0,0,0}}),0u);
+    EXPECT_EQ(step({{16,0,0,.06f,0,0,0}}),0u);
+    EXPECT_EQ(step({}),0u);
+}
+
+TEST(FreeView, DynamicRgbdCannotReplaceFreshMeasuredTexture) {
+    CameraSurfaces s;
+    s.version=34;
+    VehicleTextureMemory memory;
+    core::Detection box{};
+    box.track_id=7; box.x=10; box.w=4; box.l=box.h=2;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    auto step=[&](const Points& points) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.setOccluders(pose.transform,{box});
+        memory.update(s,pose,points,5);
+    };
+    step({{8.5f,0,0,.06f,100,0,0}});
+    s.grids={{{{8.5f,0,0},8.5f,{255,0,0},SurfaceVertex::Traffic}}};
+    step({});
+    ASSERT_EQ(s.occluders[0].model.size(),1u);
+    EXPECT_EQ(s.occluders[0].model[0].r,100);
+    pose.reset_map=true;
+    step({});
+    ASSERT_EQ(s.occluders[0].model.size(),1u);
+    EXPECT_EQ(s.occluders[0].model[0].b,255);
+    pose.reset_map=false;
+    s.grids.clear();
+    step({});
+    ASSERT_EQ(s.occluders[0].model.size(),1u);
+    step({});
+    EXPECT_TRUE(s.occluders[0].model.empty());
+}
+
+TEST(FreeView, ObjectModelFollowsTrackWithoutLeakingBetweenClasses) {
+    VehicleTextureMemory memory;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    CameraSurfaces s;
+    s.version=25;
+    core::Detection b{};
+    b.track_id=5;b.x=8;b.l=2;b.w=4;b.h=2;
+    auto step=[&](const Points& measured) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.setOccluders(pose.transform,{b});
+        memory.update(s,pose,measured,5);
+    };
+    step({{9,0,0,.06f,120,90,60}});
+    b.x=9;
+    step({});
+    ASSERT_EQ(s.occluders[0].model.size(),1u);
+    EXPECT_FLOAT_EQ(s.occluders[0].model[0].x,10);
+    b.class_id=2;
+    step({});
+    EXPECT_TRUE(s.occluders[0].model.empty());
+}
+
+TEST(FreeView, MultiViewModelMatchesExportAndRejectsCorruption) {
+    auto path=std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path()/
+              "assets/reality/multiview.json";
+    std::ifstream input(path);
+    ASSERT_TRUE(input);
+    auto model=nlohmann::json::parse(input);
+    SceneDecoder decoder(model);
+    auto features=model["check"]["features"].get<std::array<float,64>>();
+    Splat g{0,0,1,.08f,100,120,150};
+    features[3]=1;
+    decoder.apply(g,features.data());
+    EXPECT_FLOAT_EQ(g.z,1);
+    EXPECT_GT(g.radius,0);
+    EXPECT_GE(g.normal_scale,.06f);
+    model["check"]["expected"][0]=123;
+    EXPECT_THROW((void)SceneDecoder(model),std::invalid_argument);
+}
+
 TEST(FreeView, CudaTextureAndRoadVisibility) {
     if (!cudaAvailable()) GTEST_SKIP() << "no CUDA device";
     auto cam=exampleCamera();
@@ -1322,5 +1922,799 @@ TEST(FreeView, CudaMatchesCpu) {
     EXPECT_LE(cv::norm(scene.render(camera,true),scene.render(camera,false),cv::NORM_INF),1);
 }
 
+TEST(FreeView, JointDepthUsesTranslatedOpticalZAndRejectsMixedFootprints) {
+    cv::Mat3b rgb(32,32,cv::Vec3b(32,52,16));
+    const auto a=pinhole(rgb);
+    auto b=a;
+    b.projection[3]=-16; b.projection[7]=-16; b.projection[11]=-1;
+    cv::Mat1w depth(16,8,ushort(500));
+    depth.rowRange(8,16).setTo(412);
+    auto fuse=[&] { return buildSurfaces({a,b},{},core::identityTransform(),depth,1.84f,true,42); };
+    const auto supported=fuse();
+    EXPECT_GT(supported.depth_stats.cross_view,0u);
+    EXPECT_GT(supported.grids[0][19].camera_z,5.f);
+    EXPECT_LT(supported.grids[0][19].camera_z,5.12f);
+    // Grid (3,2) projects to (2.84,1.59) in b. A foreground tap
+    // invalidates this footprint even when the nearest neighbour matches.
+    depth(8+1,2)=200;
+    const auto mixed=fuse();
+    EXPECT_FLOAT_EQ(mixed.grids[0][19].camera_z,5.f);
+    EXPECT_GT(mixed.depth_stats.rejected,0u);
+}
+
+TEST(FreeView, JointDepthPreservesLiveRaysAndRejectsContradictoryViews) {
+    cv::Mat3b rgb(32,32,cv::Vec3b(32,52,16));
+    const auto a=pinhole(rgb);
+    cv::Mat1w depth(24,8,ushort(500));
+    depth.rowRange(8,16).setTo(520);
+    depth.rowRange(16,24).setTo(480);
+    auto fuse=[&](std::vector<core::PointXYZI> points) {
+        return buildSurfaces({a,a,a},points,core::identityTransform(),depth,1.84f,true,42);
+    };
+    EXPECT_FLOAT_EQ(fuse({}).grids[0][19].camera_z,5.f);
+    depth.rowRange(16,24).setTo(510);
+    const float combined=fuse({}).grids[0][19].camera_z;
+    EXPECT_GT(combined,5.f);
+    EXPECT_LT(combined,5.2f);
+    depth.rowRange(8,16).setTo(510);
+    depth.rowRange(16,24).setTo(520);
+    EXPECT_NEAR(fuse({}).grids[0][19].camera_z,combined,1.e-6f);
+    const core::PointXYZI lidar{5,.78125f,2.03125f,0};
+    EXPECT_FLOAT_EQ(fuse({lidar}).grids[0][19].camera_z,5.f);
+}
+
+TEST(FreeView, JointDepthRejectsPoorRoundTripAndMismatchedTexture) {
+    cv::Mat3b rgb(32,32,cv::Vec3b(32,52,16)),other=rgb.clone();
+    const auto a=pinhole(rgb);
+    auto b=pinhole(other);
+    cv::Mat1w depth(16,8,ushort(500));
+    depth.rowRange(8,16).setTo(520);
+    auto fuse=[&] { return buildSurfaces({a,b},{},core::identityTransform(),depth,1.84f,true,42); };
+    EXPECT_GT(fuse().grids[0][19].camera_z,5.f);
+    other.setTo(cv::Scalar::all(255));
+    EXPECT_FLOAT_EQ(fuse().grids[0][19].camera_z,5.f);
+    other.setTo(cv::Scalar(32,52,16));
+    // Alter the principal point together with the lateral baseline.
+    // The plane at 5 m aligns perfectly, but a 5.2 m point maps back
+    // 100 * .2 / 5.2 = 3.85 pixels away from the source.
+    b.projection[0]+=100;
+    b.projection[3]-=500;
+    EXPECT_FLOAT_EQ(fuse().grids[0][19].camera_z,5.f);
+}
+
+
+
+TEST(FreeView, RigidBodyFitsSlantedMeasuredSurfaceAndPreservesAppearanceEdges) {
+    auto render=[](int version) {
+        CameraSurfaces s;
+        s.version=version;
+        VehicleTextureMemory memory;
+        core::EgoPosePacket pose;
+        pose.valid=true;
+        core::Detection car{};
+        car.track_id=4; car.x=10; car.w=4; car.l=car.h=2;
+        s.setOccluders(pose.transform,{car});
+        Points returns;
+        for (int y=-1;y<=1;++y) for (int z=-1;z<=1;++z) {
+            Splat p{8.4f+.05f*z,.1f*y,.1f*z,.05f,105,105,105};
+            if (!y && !z) p.r=245;
+            returns.push_back(p);
+        }
+        memory.update(s,pose,returns,5);
+        return s.occluders.front().model;
+    };
+    const auto legacy=render(42);
+    const auto fitted=render(43);
+    ASSERT_EQ(legacy.size(),9u);
+    ASSERT_EQ(fitted.size(),9u);
+    for (const auto& p:legacy) EXPECT_FLOAT_EQ(p.normal_scale,.55f);
+    bool center=false;
+    for (const auto& p:fitted) {
+        EXPECT_NEAR(p.x,8.4f+.5f*p.z,.0001f);
+        if (p.y!=0 || p.z!=0) continue;
+        center=true;
+        EXPECT_LT(p.normal_scale,.4f);
+        EXPECT_NEAR(p.nx,-114,1);
+        EXPECT_NEAR(p.nz,57,1);
+        EXPECT_EQ(p.r,245);
+    }
+    EXPECT_TRUE(center);
+}
+
+TEST(FreeView, RigidBodyCorrectsOnlySupportedRgbdAndLeavesTrackMemoryUntouched) {
+    CameraSurfaces s;
+    s.version=43;
+    VehicleTextureMemory memory;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    core::Detection car{};
+    car.track_id=8; car.x=10; car.w=4; car.l=car.h=2;
+    Points returns;
+    for (int y=-1;y<=1;++y) for (int z=-1;z<=1;++z)
+        if (y || z) returns.push_back({8.4f,.1f*y,.1f*z,.05f,100,100,100});
+    s.grids={{{{8.425f,0,0},8.425f,{120,100,100},SurfaceVertex::Traffic}}};
+    auto step=[&](const Points& measured) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.setOccluders(pose.transform,{car});
+        memory.update(s,pose,measured,5);
+    };
+    step(returns);
+    ASSERT_EQ(s.occluders.front().model.size(),9u);
+    for (const auto& p:s.occluders.front().model) {
+        // Fitting along the normal can also move the centre laterally by
+        // a sub-millimetre amount. Identify the central sample spatially.
+        if (std::abs(p.y)<.01f && std::abs(p.z)<.01f) {
+            EXPECT_NEAR(p.x,8.4f,.003f);
+            EXPECT_LT(p.b,120);
+            EXPECT_GT(p.b,100);
+        } else EXPECT_NEAR(p.x,8.4f,.0001f);
+    }
+    // A foreground beam hides each LiDAR neighbor while leaving the
+    // center ray unoccluded. With no support the original estimate returns.
+    s.grids.clear();
+    for (auto& p:returns) {p.x*=.5f;p.y*=.5f;p.z*=.5f;}
+    step(returns);
+    ASSERT_EQ(s.occluders.front().model.size(),1u);
+    EXPECT_NEAR(s.occluders.front().model.front().x,8.425f,.0001f);
+    EXPECT_EQ(s.occluders.front().model.front().b,120);
+}
+
+TEST(FreeView, RigidBodyRejectsCollinearOrUnanchoredTangentFits) {
+    VehicleSurface body;
+    VehicleSurface::Patch patch;
+    body.reset({4,2,2},5);
+    for (int i=-2;i<=2;++i)
+        body.observe({-1.6f,.09f*i,0},{110,110,110},1,true);
+    EXPECT_FALSE(body.fit({-1.6f,0,0},{110,110,110},patch));
+    body.reset({4,2,2},9);
+    for (int y=-1;y<=1;++y) for (int z=-1;z<=1;++z)
+        body.observe({-1.6f,.1f*y,.1f*z},{110,110,110},1,!y&&!z);
+    EXPECT_FALSE(body.fit({-1.6f,0,0},{110,110,110},patch));
+}
+
+TEST(FreeView, AtlasPhotometricConsensusPreservesDetailAndRawFrames) {
+    core::CameraColorObservation cam;
+    cam.projection={8,0,0,0,0,8,0,0,0,0,1,0};
+    for (int version:{41,44}) {
+        ViewHistory history;
+        CameraSurfaces s;
+        s.version=version;
+        s.width=s.height=8;
+        s.grids.emplace_back();
+        for (int y=0;y<8;++y) for (int x=0;x<8;++x)
+            s.grids[0].push_back({{(4*x+1.5f)*5/8,(4*y+1.5f)*5/8,5},5,
+                                  {100,100,100},SurfaceVertex::Structure});
+        core::EgoPosePacket pose;
+        pose.valid=true;
+        auto update=[&](uchar value) {
+            s.pixels={cv::Mat3b(32,32,cv::Vec3b::all(value))};
+            s.pixels[0](0,0)=cv::Vec3b::all(value+30);
+            pose.timestamp_ns=300000000ULL*(++pose.frame_id);
+            history.update(s,pose,{cam});
+        };
+        update(120);
+        update(100);
+        ASSERT_TRUE(s.atlas);
+        const auto first=s.atlas;
+        update(100);
+        ASSERT_TRUE(s.atlas);
+        const int expected=version>=44?107:100;
+        EXPECT_EQ(s.atlas->pixels(1,1)[0],expected);
+        EXPECT_EQ(s.atlas->pixels(0,0)[0],expected+30);
+        EXPECT_EQ(s.atlas->grid[0].bgr[0],expected);
+        EXPECT_EQ(first->pixels(1,1)[0],120);
+        EXPECT_EQ(s.candidates.back()->pixels(1,1)[0],100);
+        update(100);
+        EXPECT_EQ(s.atlas->pixels(1,1)[0],100);
+    }
+}
+
+TEST(FreeView, AtlasRejectsOcclusionAndInconsistentStaticDepth) {
+    TextureFrame view;
+    view.project_rays=cv::Matx33f(8,0,0,0,8,0,0,0,1);
+    view.eye={0,0,0};
+    view.pixels=cv::Mat3b(32,32,cv::Vec3b::all(120));
+    view.grid.assign(64,SurfaceVertex{{8,8,5},5,{},SurfaceVertex::Structure});
+    auto now=view;
+    now.pixels=cv::Mat3b(32,32,cv::Vec3b::all(100));
+    const auto center=now.grid[0];
+    EXPECT_EQ(atlas::correction(now,view,0,0),cv::Vec3i(7,7,7));
+    for (auto& p:view.grid) p.camera_z=3;
+    EXPECT_EQ(atlas::correction(now,view,0,0),cv::Vec3i{});
+    EXPECT_FALSE(atlas::contradicted(center,view));
+    for (auto& p:view.grid) p.camera_z=9;
+    EXPECT_TRUE(atlas::contradicted(center,view));
+    for (auto& p:view.grid) p.kind=SurfaceVertex::Traffic;
+    EXPECT_FALSE(atlas::contradicted(center,view));
+    for (auto& p:view.grid) p.camera_z=5;
+    EXPECT_EQ(atlas::correction(now,view,0,0),cv::Vec3i{});
+}
+
+
+TEST(FreeView, TemporalCudaMatchesMaskedMotionAndClearsBetweenStreams) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    TemporalResolve host,device,other;
+    MeshView view{48,32,40,100,{}, {1,0,0,0,1,0,0,0,1},{}};
+    for (int tick=0;tick<5;++tick) {
+        cv::Mat a(32,48,CV_8UC3,cv::Scalar::all(100+tick*7));
+        cv::Mat1f z(32,48,5.f),mask(32,48,1.e30f);
+        z.col(6+tick).setTo(3.f);
+        mask.col(10+tick).setTo(3.f);
+        cv::Mat b=a.clone();
+        view.eye[0]=tick*.125f;
+        int id=tick==4 ? 7:tick;
+        host.resolve(view,a,z,mask,id,0,true,false);
+        device.resolve(view,b,z,mask,id,0,true,true);
+        EXPECT_TRUE(device.device);
+        EXPECT_TRUE(device.rgb.empty());
+        EXPECT_LE(cv::norm(a,b,cv::NORM_INF),1);
+        if (tick==1) {
+            EXPECT_LT(b.at<cv::Vec3b>(4,2)[0],107);
+            EXPECT_EQ(b.at<cv::Vec3b>(4,11)[0],107);
+            cv::Mat clean(32,48,CV_8UC3,cv::Scalar::all(123));
+            other.resolve(view,clean,z,{},id,0,true,true);
+            EXPECT_EQ(clean.at<cv::Vec3b>(4,2)[0],123);
+        }
+        if (tick==4) { EXPECT_EQ(b.at<cv::Vec3b>(4,4)[0],128); }
+    }
+    view.width=24;
+    cv::Mat small(32,24,CV_8UC3,cv::Scalar::all(124));
+    device.resolve(view,small,cv::Mat1f(32,24,5.f),{},8,0,true,true);
+    EXPECT_EQ(small.at<cv::Vec3b>(3,5)[0],124);
+    device.resolve(view,small,cv::Mat1f(32,24,5.f),{},9,0,true,false);
+    EXPECT_FALSE(device.device);
+    EXPECT_FALSE(device.rgb.empty());
+}
+
+TEST(FreeView, OnlineHeadPredictsBeforeSeeingTheNextViewAndRejectsOcclusion) {
+    OnlineRadiance model;
+    DecoderBatch::Row row{};
+    row[8]=.25f; row[10]=1;
+    for(int i=0;i<3;++i) row[24+i]=110.f/255;
+    Surface grid(16,SurfaceVertex{{0,0,0},8,{110,110,110},SurfaceVertex::Smooth});
+    cv::Matx34f projection(1,0,6,0, 0,1,6,0, 0,0,1,0);
+    auto blocked=[](cv::Vec3f) {return false;};
+    auto emit=[&] {
+        Splat p{};
+        for(int i=0;i<20;++i) {
+            p={0,0,8,.08f,100,100,100};
+            model.adapt(p,row,12*i);
+        }
+        return p;
+    };
+    EXPECT_EQ(emit().r,100);
+    model.observe(grid,4,4,projection,[](cv::Vec3f){return true;});
+    EXPECT_EQ(model.stats.pairs,0);
+    EXPECT_EQ(emit().r,100);
+    grid[5].camera_z=4;
+    model.observe(grid,4,4,projection,blocked);
+    EXPECT_EQ(model.stats.pairs,0);
+    grid[5].camera_z=8;
+    grid[5].kind=SurfaceVertex::Traffic;
+    emit();
+    model.observe(grid,4,4,projection,blocked);
+    EXPECT_EQ(model.stats.pairs,0);
+    grid[5].kind=SurfaceVertex::Smooth;
+    for (int step=0;step<30;++step) {
+        emit();
+        model.observe(grid,4,4,projection,blocked);
+        ASSERT_EQ(model.stats.pairs,20);
+    }
+    EXPECT_LT(model.stats.after,model.stats.before);
+    const auto p=emit();
+    EXPECT_GT(p.r,104);
+    EXPECT_LE(p.r,109);
+    EXPECT_FLOAT_EQ(p.z,8.f);
+    row[10]=0;
+    EXPECT_EQ(emit().r,100);
+    model=OnlineRadiance{};
+    row[10]=1;
+    EXPECT_EQ(emit().r,100);
+}
+
+TEST(FreeView, ExtendedGapsRequireTwoIndependentHistoricalColors) {
+    CameraSurfaces s;
+    s.version=44;
+    for (int i=0;i<2;++i) {
+        auto frame=std::make_shared<TextureFrame>();
+        frame->forward={0,0,1}; frame->eye={2.f*i,0,0};
+        frame->project_rays=cv::Matx33f(16,0,16,0,16,16,0,0,1);
+        frame->pixels=cv::Mat3b(32,32,cv::Vec3b(50+10*i,80,90));
+        frame->grid.resize(64);
+        for (auto& p:frame->grid) p.camera_z=10;
+        s.candidates.push_back(frame);
+    }
+    cv::Mat1f z(15,15,1.e30f),mask(15,15,2.f);
+    z(7,1)=z(7,13)=10;
+    mask(7,1)=mask(7,7)=mask(7,13)=1.e30f;
+    cv::Mat3b img(15,15,cv::Vec3b(62,80,90));
+    MeshView view{};
+    view.width=view.height=15; view.focal=16;
+    view.axes[0]=view.axes[4]=view.axes[8]=1;
+    int dual=0,wide=0;
+    auto sample=[&]{return resolveDisocclusions(s,view,z,mask,img,&dual,&wide);};
+    EXPECT_EQ(sample(),1);
+    EXPECT_EQ(dual,1);
+    EXPECT_EQ(wide,1);
+    EXPECT_GT(img(7,7)[0],50);
+    EXPECT_LT(img(7,7)[0],60);
+    EXPECT_GT(z(7,7),1.e20f);
+    auto bad=std::make_shared<TextureFrame>(*s.candidates.back());
+    bad->pixels=cv::Mat3b(32,32,cv::Vec3b(121,80,90));
+    s.candidates.back()=bad;
+    EXPECT_EQ(sample(),0);
+    EXPECT_EQ(dual,0);
+    s.candidates.pop_back();
+    EXPECT_EQ(sample(),0);
+}
+
+TEST(FreeView, TemporalRejectsIncompatibleMatricesBeforeTransfer) {
+    TemporalResolve state;
+    cv::Mat img(8,8,CV_8UC3);
+    MeshView view{};
+    EXPECT_THROW(state.resolve(view,img,cv::Mat1f(4,4),{},0,0,true,true),cv::Exception);
+    EXPECT_THROW(state.resolve(view,img,cv::Mat1f(8,8),cv::Mat1f(4,8),0,0,true,true),cv::Exception);
+}
+
+
+TEST(FreeView, PersistentGaussiansFuseInWorldAndRejectVisibilityConflicts) {
+    PersistentScene memory;
+    CameraSurfaces s;
+    s.version=54;
+    s.width=s.height=6;
+    s.grids.resize(1);
+    core::CameraColorObservation cam;
+    cam.width=cam.height=24;
+    cam.projection={10,24,0,0,10,0,-24,0,1,0,0,0};
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    Splat point{8.02f,0,0,.075f,100,100,100};
+    point.nx=-127;
+    auto step=[&](Points input,float depth,bool hole=false,
+                  std::vector<core::Detection> boxes={}) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.grids[0].assign(36,SurfaceVertex{{},depth,{100,100,100},SurfaceVertex::Smooth});
+        if (hole) s.grids[0][14].camera_z=0;
+        memory.update(input,s,{cam},pose,boxes);
+        return input;
+    };
+    step({point,point},8);
+    // Multiple input candidates from the same instant are not temporal support.
+    EXPECT_TRUE(step({},8).empty());
+    point.x=8.04f;
+    point.r=120;
+    auto current=step({point},8);
+    EXPECT_EQ(memory.fused,1);
+    ASSERT_EQ(current.size(),1u);
+    EXPECT_LT(current.front().r,120);
+    EXPECT_GT(current.front().r,100);
+    pose.transform[3]=1;
+    auto restored=step({},7,true);
+    ASSERT_EQ(restored.size(),1u);
+    EXPECT_NEAR(restored[0].x,8.04f,.025f);
+    EXPECT_LT(restored[0].opacity,255);
+    EXPECT_TRUE(step({},4).empty()); // hidden by a nearer foreground
+    EXPECT_EQ(step({},7).size(),1u);
+    EXPECT_TRUE(step({},10).empty()); // free-space evidence retires it
+    EXPECT_EQ(memory.retained,0);
+    EXPECT_TRUE(step({},7).empty());
+    step({point},7);
+    step({point},7);
+    core::Detection car{};
+    car.track_id=2;car.x=7;car.w=car.l=car.h=2;
+    EXPECT_TRUE(step({},7,false,{car}).empty());
+    EXPECT_EQ(memory.retained,0);
+    EXPECT_TRUE(step({},7).empty());
+    step({point},7);
+    step({point},7);
+    pose.timestamp_ns+=1000000000;
+    EXPECT_TRUE(step({},7).empty());
+    EXPECT_EQ(memory.retained,0);
+}
+
+TEST(FreeView, PersistentGaussiansRequireOppositeRaySupportAndExpireWithoutRefresh) {
+    PersistentScene memory;
+    CameraSurfaces s;
+    s.version=54;
+    s.width=s.height=6;
+    s.grids={Surface(36)};
+    core::CameraColorObservation cam;
+    cam.width=cam.height=24;
+    cam.projection={10,24,0,0,10,0,-24,0,1,0,0,0};
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    Splat p{8,0,0,.075f,60,70,90};
+    p.nx=-127;
+    auto step=[&](Points input) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        memory.update(input,s,{cam},pose,{});
+        return input;
+    };
+    auto& grid=s.grids[0];
+    grid[14]={{},8,{90,70,60},SurfaceVertex::Smooth};
+    step({p});
+    step({p});
+    grid[13]=grid[14];
+    grid[14].camera_z=0;
+    EXPECT_TRUE(step({}).empty());
+    grid[15]=grid[13];
+    EXPECT_EQ(step({}).size(),1u);
+    for (int n=0;n<8;++n) step({});
+    EXPECT_EQ(memory.retained,0);
+    EXPECT_TRUE(step({}).empty());
+    grid[14]=grid[13];
+    grid[14].kind=SurfaceVertex::Traffic;
+    step({p});
+    step({p});
+    EXPECT_EQ(memory.retained,0);
+}
+
+TEST(FreeView, VehicleRegistrationCorrectsTrackJitterWithoutShiftingCurrentLidar) {
+    CameraSurfaces s;
+    s.version=55;
+    core::EgoPosePacket pose;
+    pose.valid=true;
+    core::Detection car{};
+    car.track_id=4; car.x=10; car.w=4; car.l=car.h=2;
+    VehicleTextureMemory memory;
+    auto step=[&](Points input) {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        s.setOccluders(pose.transform,{car});
+        return memory.update(s,pose,input,5);
+    };
+    Points input;
+    for (int i=-3;i<=3;++i)
+        input.push_back({8.3f,.25f*i,0,.06f,110,110,110});
+    step(input);
+    // The tracker overestimates translation by 9 cm. Six distinct bins
+    // agree on the visible face; one missing return follows the rigid fit.
+    input.pop_back();
+    car.x+=.39f;
+    for (auto& p:input) p.x+=.30f;
+    EXPECT_EQ(step(input),1u);
+    ASSERT_EQ(s.occluders.front().model.size(),7u);
+    for (const auto& p:s.occluders.front().model) EXPECT_NEAR(p.x,8.6f,.0001f);
+}
+
+TEST(FreeView, VehicleRegistrationRejectsConflictingAndUnderconstrainedReturns) {
+    BodyRegistration registration({4,2,2});
+    for (int i=-3;i<=3;++i) {
+        registration.reference({-1.7f,.25f*i,0},{80,80,80});
+        registration.observe({i>0?-1.61f:-1.79f,.25f*i,0},{80,80,80});
+        if (i==0) { EXPECT_EQ(registration.solve(),cv::Vec3f{}); }
+    }
+    EXPECT_EQ(registration.solve(),cv::Vec3f{});
+}
+
+
+TEST(FreeView, JointOnlineDepthLearnsFromFutureScanAndProtectsDirectCells) {
+    OnlineRadiance model;
+    DecoderBatch::Row row{};
+    row[4]=8;
+    row[8]=8.f/35;
+    row[10]=1;
+    for(int k=0;k<3;++k) row[24+k]=100.f/255;
+    Surface grid(16,SurfaceVertex{{0,0,0},8,{100,100,100},SurfaceVertex::Smooth});
+    cv::Matx34f projection(1,0,6,0, 0,1,6,0, 0,0,1,0);
+    cv::Mat1f raw(4,4,0.f);
+    auto blocked=[](cv::Vec3f){return false;};
+    auto emit=[&](bool anchor=false) {
+        Splat p{};
+        for(int i=0;i<20;++i) {
+            p={0,0,anchor?8.06f:8.f,.08f,100,100,100};
+            p.opacity=200;
+            model.adapt(p,row,12*i,anchor);
+        }
+        return p;
+    };
+    // No prior predictions. A current scan cannot train on its own output.
+    raw(1,1)=8.165f;
+    model.observe(grid,4,4,projection,blocked,raw);
+    EXPECT_EQ(model.stats.depth_pairs,0);
+    EXPECT_FLOAT_EQ(emit().radius,.08f);
+    raw(1,1)=4;
+    model.observe(grid,4,4,projection,blocked,raw);
+    EXPECT_EQ(model.stats.pairs,0);
+    EXPECT_EQ(model.stats.depth_pairs,0);
+    raw(1,1)=8.165f;
+    emit();
+    model.observe(grid,4,4,projection,[](cv::Vec3f){return true;},raw);
+    EXPECT_EQ(model.stats.depth_pairs,0);
+    for(int i=0;i<24;++i) {
+        emit();
+        model.observe(grid,4,4,projection,blocked,raw);
+        ASSERT_EQ(model.stats.depth_pairs,20);
+    }
+    const auto p=emit();
+    EXPECT_LT(p.radius,.08f);
+    EXPECT_GE(p.radius,.0719f);
+    EXPECT_LT(p.opacity,200);
+    EXPECT_EQ(model.stats.tightened,20);
+    model.observe(grid,4,4,projection,blocked,raw);
+    const auto anchor=emit(true);
+    EXPECT_FLOAT_EQ(anchor.z,8.f);
+    EXPECT_FLOAT_EQ(anchor.radius,.08f);
+    EXPECT_EQ(model.stats.anchors,20);
+    EXPECT_EQ(model.stats.tightened,0);
+    model.observe(grid,4,4,projection,blocked,raw);
+    EXPECT_EQ(model.stats.depth_pairs,0);
+    // A nearby hit in a different 4x4 cell must not act as supervision.
+    raw(1,2)=8.165f;
+    raw(1,1)=0;
+    for(int i=0;i<10;++i) {
+        emit();
+        model.observe(grid,4,4,projection,blocked,raw);
+        EXPECT_EQ(model.stats.depth_pairs,0);
+        EXPECT_EQ(model.stats.pairs,20);
+    }
+    EXPECT_FLOAT_EQ(emit().radius,.08f);
+}
+
+
+TEST(FreeView, ContactShadowFollowsOrientedBoxOnlyOnVisibleGround) {
+    CameraSurfaces s;
+    s.plane={0,0,0};
+    core::Detection b{};
+    b.class_id=0; b.track_id=8; b.w=4; b.l=2; b.z=1; b.h=2;
+    MeshView view{101,101,100,100,{0,0,10},{1,0,0,0,-1,0,0,0,-1},{}};
+    cv::Mat1f depth(101,101,10.f);
+    depth(50,49)=6;
+    depth(50,50)=1.e30f;
+    depth(50,51)=16;
+    const auto original=depth.clone();
+    auto draw=[&](int opacity) {
+        s.setOccluders(core::identityTransform(),{b});
+        s.occluders.front().model.resize(24);
+        for (auto& p:s.occluders.front().model) p.opacity=uchar(opacity);
+        cv::Mat3b img(101,101,cv::Vec3b(128,128,128));
+        img(51,50)={15,15,15};
+        sceneLight(s,view,depth,img);
+        return img;
+    };
+    const auto strong=draw(210);
+    for (int x=49;x<=51;++x) EXPECT_EQ(strong(50,x)[0],128);
+    EXPECT_EQ(strong(51,50)[0],15);
+    EXPECT_GE(strong(50,69)[0],110);
+    EXPECT_LT(strong(50,69)[0],strong(50,72)[0]);
+    EXPECT_LT(strong(50,72)[0],128);
+    EXPECT_EQ(strong(50,76)[0],128);
+    EXPECT_EQ(strong(72,50)[0],128);
+    EXPECT_GT(draw(127)(50,69)[0],strong(50,69)[0]);
+    b.rt=float(CV_PI/2);
+    const auto rotated=draw(210);
+    EXPECT_EQ(rotated(50,72)[0],128);
+    EXPECT_LT(rotated(72,50)[0],128);
+    b.z=1.65f;
+    EXPECT_EQ(draw(210)(72,50)[0],128);
+    EXPECT_EQ(cv::norm(depth,original,cv::NORM_INF),0);
+}
+
+TEST(FreeView, ContactShadowRejectsGrazingForegroundAndWeakSupport) {
+    CameraSurfaces s;
+    s.plane={0,0,0};
+    core::Detection b{};
+    b.track_id=3; b.class_id=0; b.x=20; b.w=4; b.l=2; b.h=2; b.z=1;
+    s.setOccluders(core::identityTransform(),{b});
+    MeshView view{101,101,100,100,{0,0,1},{0,-1,0,0,0,1,1,0,0},{}};
+    cv::Mat1f depth(101,101,20.f);
+    cv::Mat3b img(101,101,cv::Vec3b(100,100,100));
+    sceneLight(s,view,depth,img);
+    EXPECT_EQ(img(55,50)[0],100);
+    s.occluders.front().model.resize(30);
+    depth(55,50)=19;
+    sceneLight(s,view,depth,img);
+    EXPECT_EQ(img(55,50)[0],100);
+    EXPECT_LT(img(55,52)[0],100);
+}
+
+
+TEST(FreeView, PackedObservedDepthMatchesDenseAndSparseNeighborhoods) {
+    for (int stride:{1,3}) {
+        cv::Mat1f reference(16,26,.1f),anchors(16,26,0.f),trustA,trustB;
+        cv::Mat1b live(16,26,uchar(0)),blocked(16,26,uchar(0));
+        cv::Mat3b rgb(16,26,cv::Vec3b(30,70,100));
+        for (int y=0;y<reference.rows;++y) for (int x=0;x<reference.cols;++x) {
+            const float z=(x<13 ? 8.5f : 15.f)+.012f*x+.009f*y;
+            reference(y,x)=.93f/z;
+            if ((x+y)%stride==0) {
+                anchors(y,x)=z;
+                if ((2*x+y)%5==0) live(y,x)=255;
+            }
+            if (x==7 && y>5) blocked(y,x)=255;
+        }
+        rgb(5,8)={255,255,255};
+        auto fast=reference.clone();
+        auto blockedB=blocked.clone();
+        CameraSurfaces::DepthStats a{},b{};
+        const auto n=observedDepth(reference,anchors,live,rgb,blocked,trustA,a);
+        const auto m=observedDepth(fast,anchors,live,rgb,blockedB,trustB,b,true);
+        ASSERT_GT(m,0u);
+        EXPECT_EQ(n,m);
+        EXPECT_EQ(a.live,b.live);
+        EXPECT_LE(cv::norm(reference,fast,cv::NORM_INF),1.e-5);
+        EXPECT_LE(cv::norm(trustA,trustB,cv::NORM_INF),2.e-5);
+    }
+}
+
+
+TEST(FreeView, ObservedCudaParityWithBoundaryMasksAndResizedSlots) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    for (int width:{41,67,19}) {
+        const int height=29;
+        cv::Mat1f observed(height,width,0.f),a(height,width,.11f),ta,tb;
+        cv::Mat1b live(height,width,uchar(0)),blocked(height,width,uchar(0));
+        cv::Mat3b rgb(height,width,cv::Vec3b(70,94,116));
+        for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+            const bool left=x<width/2;
+            const float z=(left?7.f:15.f)+.02f*x+.008f*y;
+            a(y,x)=(x+5*y)%17==0?0.f:.95f/z;
+            if ((3*x+7*y)%5<2) observed(y,x)=z;
+            if ((3*x+7*y)%5==0) live(y,x)=255;
+            if (x==5 || x==6) blocked(y,x)=255;
+            if (!left) rgb(y,x)={110,80,120};
+        }
+        auto b=a.clone();
+        auto mask=blocked.clone();
+        CameraSurfaces::DepthStats ref{},gpu{};
+        const auto m=observedDepth(a,observed,live,rgb,blocked,ta,ref);
+        const auto before=observedCudaCount();
+        const auto n=observedDepth(b,observed,live,rgb,mask,tb,gpu,true);
+        ASSERT_GT(observedCudaCount(),before);
+        EXPECT_EQ(n,m);
+        EXPECT_EQ(gpu.live,ref.live);
+        EXPECT_EQ(gpu.temporal,ref.temporal);
+        EXPECT_EQ(gpu.filled,ref.filled);
+        EXPECT_LE(cv::norm(a,b,cv::NORM_INF),1.e-5);
+        EXPECT_LE(cv::norm(ta,tb,cv::NORM_INF),2.e-5);
+    }
+}
+
+
+TEST(FreeView, ResidentDisplayRejectsStaleMaskedAndRecirculatedDepth) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    auto device=makeDisplayDevice();
+    ASSERT_TRUE(device);
+    DisplayBatch b{};
+    b.camera={17,17,16,100,{}, {1,0,0,0,1,0,0,0,1},{}};
+    GridVertex corners[]={{-2,2,5,5,30,90,130,0},{2,2,5,5,30,90,130,0},
+                           {-2,-2,5,5,30,90,130,0},{2,-2,5,5,30,90,130,0}};
+    const void* grids[]={corners};
+    b.live={grids,1,2,2,nullptr,0,0,true};
+    cv::Mat3b image(17,17);
+    cv::Mat1f depth(17,17),mask(17,17,1.e30f);
+    DisplayStats stats{};
+    auto draw=[&](bool valid) {
+        b.id=++b.frame;
+        b.sample_us+=100000;
+        for (auto& v:corners) v.camera_z=valid?5:0;
+        return device->render(b,image.data,depth.ptr<float>(),stats);
+    };
+    b.past.cameras=1;
+    EXPECT_FALSE(draw(true));
+    b.past={};
+    ASSERT_TRUE(draw(true));
+    EXPECT_NEAR(depth(8,8),5.f,.01f);
+    ASSERT_TRUE(draw(false));
+    EXPECT_GT(stats.reprojected,0);
+    EXPECT_NEAR(depth(8,8),5.f,.01f);
+    for (int i=0;i<4;++i) ASSERT_TRUE(draw(false));
+    EXPECT_EQ(stats.reprojected,0);
+    EXPECT_EQ(stats.missing,17*17);
+    ASSERT_TRUE(draw(true));
+    mask(8,8)=4;
+    b.limit=mask.ptr<float>();
+    ASSERT_TRUE(draw(false));
+    EXPECT_GE(depth(8,8),1.e20f);
+    b.limit=nullptr;
+    ASSERT_TRUE(draw(true));
+    b.sample_us-=500000;
+    ASSERT_TRUE(draw(false));
+    EXPECT_EQ(stats.reprojected,0);
+    ASSERT_TRUE(draw(true));
+    b.sample_us+=800000;
+    ASSERT_TRUE(draw(false));
+    EXPECT_EQ(stats.reprojected,0);
+    ASSERT_TRUE(draw(true));
+    b.pose_source++;
+    ASSERT_TRUE(draw(false));
+    EXPECT_EQ(stats.reprojected,0);
+    ASSERT_TRUE(draw(true));
+    b.temporal=false;
+    ASSERT_TRUE(draw(false));
+    EXPECT_EQ(stats.reprojected,0);
+}
+
+TEST(FreeView, ConcurrentVehicleMatchesSerialIncludingOcclusionAndShadow) {
+    Render3DConfig view;
+    view.width=240; view.height=140; view.fov_deg=46; view.max_distance=100;
+    view.view_pos={-6,0,3}; view.view_target={0,0,-1};
+    core::TemporalOccupancyPacket pose{};
+    VehicleAsset asset;
+    VehicleAsset::Part part{};
+    part.vertices={{-2,-1,0},{-2,1,0},{-2,0,2}};
+    part.normals.assign(3,cv::Vec3f(-1,0,0));
+    part.triangles={{0,1,2}};
+    part.base={.2f,.6f,.9f};
+    part.roughness=.5f;
+    asset.parts.push_back(part);
+    auto layer=prepareVehicle(view,pose,1.84f,asset,{});
+    ASSERT_GT(cv::countNonZero(layer.z<100),20);
+    cv::Mat1f z(view.height,view.width,1.e30f);
+    z.colRange(115,125).setTo(2.f);
+    auto other=z.clone();
+    cv::Mat a(z.size(),CV_8UC3,cv::Scalar(75,80,110)),b=a.clone();
+    composite(view,pose,nullptr,true,{},a,z,nullptr,Layers::Off,{},nullptr,-1,nullptr,&asset);
+    composite(view,pose,nullptr,true,{},b,other,nullptr,Layers::Off,{},nullptr,-1,nullptr,
+              &asset,{},nullptr,true,true,&layer);
+    EXPECT_EQ(cv::norm(a,b,cv::NORM_INF),0);
+    EXPECT_EQ(cv::norm(z,other,cv::NORM_INF),0);
+    EXPECT_EQ(other(65,120),2.f);
+}
+
+TEST(FreeView, CalibratedSweepRequiresTextureVisibilityAndWeakSourceDepth) {
+    DepthView src,dst;
+    auto init=[](DepthView& d,float inv) {
+        d.inv=cv::Mat1f(16,32,inv);
+        d.trust=cv::Mat1f(16,32,0.f);
+        d.blocked=cv::Mat1b(16,32,uchar(0));
+        d.live=cv::Mat1b(16,32,uchar(0));
+        d.rgb=cv::Mat3b(16,32,cv::Vec3b::all(60));
+    };
+    init(src,.1f);
+    init(dst,.105f);
+    float residual=0,confidence=0;
+    auto match=[&]() {
+        // The true feature lies twelve cells to the right. The prior
+        // projects one cell short and needs two inverse-depth steps.
+        return photoMatch(src,dst,8,8,{33.5f,33.5f,1},{48.f/.109f,0,0},
+                          cv::Matx33f::eye(),residual,confidence);
+    };
+    EXPECT_FALSE(match());
+    src.rgb(8,8)=dst.rgb(8,20)=cv::Vec3b::all(185);
+    src.rgb(8,7)=dst.rgb(8,19)=cv::Vec3b::all(35);
+    ASSERT_TRUE(match());
+    EXPECT_NEAR(residual,.009f,.0001f);
+    EXPECT_GT(confidence,.6f);
+    dst.blocked(8,20)=255;
+    EXPECT_FALSE(match());
+    dst.blocked(8,20)=0;
+    src.trust(8,8)=1;
+    EXPECT_FALSE(match());
+    src.trust(8,8)=0;
+    dst.live.setTo(255);
+    dst.inv.setTo(.25f);
+    EXPECT_FALSE(match());
+}
+
+TEST(FreeView, EgoLightingUsesAllCamerasAndResetsAfterSeek) {
+    ViewHistory history;
+    CameraSurfaces s;
+    s.width=s.height=2;
+    s.version=59;
+    s.grids.resize(6,Surface(4));
+    for (int k=0;k<6;++k) s.pixels.emplace_back(8,8,cv::Vec3b::all(k?20:245));
+    core::EgoPosePacket pose{};
+    pose.valid=true;
+    std::vector<core::CameraColorObservation> cams(6);
+    for (auto& c:cams) c.projection={1,0,0,0,0,1,0,0,0,0,1,0};
+    auto advance=[&] {
+        ++pose.frame_id;
+        pose.timestamp_ns+=100000000;
+        history.update(s,pose,cams);
+    };
+    advance();
+    EXPECT_NEAR(s.ego_light,.25f,.001f);
+    for (auto& p:s.pixels) p.setTo(cv::Scalar::all(110));
+    advance();
+    EXPECT_GT(s.ego_light,.25f);
+    EXPECT_LT(s.ego_light,.5f);
+    pose.reset_map=true;
+    advance();
+    EXPECT_EQ(s.ego_light,1.f);
+}
 } // namespace
 } // namespace lidar_core::nodes::view

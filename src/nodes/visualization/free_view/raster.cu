@@ -30,16 +30,99 @@ __global__ void initialize(float* depth, int n) {
     if (i < n) depth[i] = 1.e30f;
 }
 
+// Each 8x8 block owns its colour/depth pixels. The final counter counts
+// overflowing tiles, not lost entries. Those tiles use the original kernels.
+constexpr int tileSide=8, binSize=256;
+struct Footprint { Projected p; float repeated; };
+
+__global__ void binFootprints(const Splat* points,int count,MeshView view,
+                              Footprint* visible,int* counts,int* ids,int nx,int tiles) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=count) return;
+    Projected p;
+    if (!projectSplat(points[i],view,true,p)) {
+        visible[i].p.depth=0;
+        return;
+    }
+    const auto& v=points[i];
+    const float repeated=v.dense_support>=2 ?
+        fminf(1.f,v.dense_support*.25f)*(abs(int(v.nz))>115 ? .25f : 1.f) : 0.f;
+    visible[i]={p,repeated};
+    for (int y=p.y0/tileSide;y<=p.y1/tileSide;++y)
+        for (int x=p.x0/tileSide;x<=p.x1/tileSide;++x) {
+            const int t=y*nx+x;
+            const int slot=atomicAdd(counts+t,1);
+            if (slot<binSize) ids[t*binSize+slot]=i;
+            else if (slot==binSize) atomicAdd(counts+tiles,1);
+        }
+}
+
+__global__ void renderBins(const Footprint* visible,const int* counts,const int* ids,
+                           int width,int height,float* depth,float4* sums,float* support) {
+    const int tile=blockIdx.y*gridDim.x+blockIdx.x;
+    const int count=counts[tile];
+    if (!count || count>binSize) return;
+    const int lane=threadIdx.x;
+    __shared__ int order[binSize];
+    __shared__ Footprint data[binSize];
+    int length=1;
+    while (length<count) length*=2;
+    for (int j=lane;j<length;j+=blockDim.x)
+        order[j]=j<count?ids[tile*binSize+j]:0x7fffffff;
+    __syncthreads();
+    // Stable source order makes the final floating-point reduction
+    // independent of atomic insertion order, even for equal-depth splats.
+    for (int k=2;k<=length;k*=2) for (int gap=k/2;gap;gap/=2) {
+        for (int j=lane;j<length/2;j+=blockDim.x) {
+            int a=2*j-(j&(gap-1)),b=a+gap;
+            const int lo=order[a],hi=order[b];
+            if ((a&k)?lo<hi:lo>hi) { order[a]=hi; order[b]=lo; }
+        }
+        __syncthreads();
+    }
+    for (int j=lane;j<count;j+=blockDim.x) data[j]=visible[order[j]];
+    __syncthreads();
+    int x=blockIdx.x*tileSide+lane%tileSide;
+    int y=blockIdx.y*tileSide+lane/tileSide;
+    if (x>=width || y>=height) return;
+    float front=1.e30f,weight=0;
+    float4 sum={};
+    for (int pass=0;pass!=2;++pass) {
+        for (int j=0;j<count;++j) {
+            const auto& p=data[j].p;
+            if (x<p.x0 || x>p.x1 || y<p.y0 || y>p.y1) continue;
+            if (pass && p.depth>front+p.tolerance) continue;
+            float d=gaussianDistance(p,x-p.u,y-p.v);
+            if (d>p.cutoff) continue;
+            if (!pass) front=fminf(front,p.depth);
+            else {
+                float a=p.opacity*expf(-.5f*d);
+                sum.x+=a*p.b; sum.y+=a*p.g; sum.z+=a*p.r; sum.w+=a;
+                weight+=a*data[j].repeated;
+            }
+        }
+    }
+    const int pixel=y*width+x;
+    depth[pixel]=front;
+    sums[pixel]=sum;
+    support[pixel]=weight;
+}
+
 // Positive IEEE float depths are ordered like their unsigned bit patterns.
 // The second pass blends only contributors close to the front surface.
 template<bool blend>
-__global__ void splat(const Splat* points,int count,MeshView view,bool textured,float* depth,float4* sum,float* support) {
+__global__ void splat(const Splat* points,int count,MeshView view,bool textured,float* depth,float4* sum,float* support,
+                      const Footprint* visible,const int* counts,int nx,int tiles) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= count) return;
     Projected p;
-    if (!projectSplat(points[i],view,textured,p)) return;
+    if (visible) {
+        if (!counts[tiles] || !visible[i].p.depth) return;
+        p=visible[i].p;
+    } else if (!projectSplat(points[i],view,textured,p)) return;
     for (int y=p.y0; y<=p.y1; ++y) {
         for (int x=p.x0; x<=p.x1; ++x) {
+            if (visible && counts[y/tileSide*nx+x/tileSide]<=binSize) continue;
             const float dx=x-p.u, dy=y-p.v;
             const float d=gaussianDistance(p,dx,dy);
             if (d > p.cutoff) continue;
@@ -109,7 +192,7 @@ __device__ unsigned channel(float x) {
 }
 
 __global__ void triangles(const Screen* screen,int w,int h,int count,bool road,
-                          MeshView view, Fragment* fragments, bool reality=false) {
+                          MeshView view, Fragment* fragments, bool reality=false, const unsigned char* pixels=nullptr) {
     const int id=blockIdx.x*blockDim.x+threadIdx.x;
     const int i=id/2;
     if (i>=count || i%w==0 || (i/w)%h==0) return;
@@ -151,7 +234,15 @@ __global__ void triangles(const Screen* screen,int w,int h,int count,bool road,
         if (u<-.0001f || v<-.0001f || u+v>1.0001f) continue;
         const float wa=(1-u-v)/a.z,wb=u/b.z,wc=v/c.z;
         const float z=1/(wa+wb+wc);
-        const unsigned rgb=channel((a.color.x*wa+b.color.x*wb+c.color.x*wc)*z) |
+        unsigned rgb;
+        if (pixels) {
+            const int ia=flip?i-w:i-w-1, ib=flip?((id&1)?i:i-w-1):((id&1)?i-1:i-w), ic=flip?i-1:i;
+            const float l=wa*a.source_z,m=wb*b.source_z,n=wc*c.source_z;
+            const float scale=4.f/(l+m+n);
+            float tx=1.5f+scale*(l*(ia%w)+m*(ib%w)+n*(ic%w));
+            float ty=1.5f+scale*(l*(ia/w%h)+m*(ib/w%h)+n*(ic/w%h));
+            rgb=sampleSource(pixels+size_t(i/(w*h))*w*h*48,w*4,h*4,tx,ty);
+        } else rgb=channel((a.color.x*wa+b.color.x*wb+c.color.x*wc)*z) |
             (channel((a.color.y*wa+b.color.y*wb+c.color.y*wc)*z)<<8) |
             (channel((a.color.z*wa+b.color.z*wb+c.color.z*wc)*z)<<16);
         atomicMin(fragments+y*view.width+x,(Fragment(__float_as_uint(z))<<32)|quality|rgb);
@@ -220,9 +311,28 @@ struct Workspace {
     Buffer<uchar4> road;
     Buffer<Screen> screen;
     Buffer<Fragment> pixels;
-    Buffer<unsigned char> mask;
+    Buffer<unsigned char> mask,source;
 
-    ~Workspace() { if (stream) cudaStreamDestroy(stream); }
+    Buffer<Footprint> projected;
+    Buffer<int> bins,ids;
+    cudaEvent_t events[5]{};
+
+    ~Workspace() {
+        for (auto e:events) if (e) cudaEventDestroy(e);
+        if (stream) cudaStreamDestroy(stream);
+    }
+
+    bool mark(int i) {
+        auto& event=events[i];
+        if (!event && cudaEventCreate(&event)!=cudaSuccess) return false;
+        return cudaEventRecord(event,stream)==cudaSuccess;
+    }
+
+    bool timings(RasterTimings& stats,bool resident=false) {
+        return cudaEventElapsedTime(&stats.gaussian_ms,events[0],events[1])==cudaSuccess &&
+               cudaEventElapsedTime(&stats.texture_ms,events[1],events[2])==cudaSuccess &&
+               cudaEventElapsedTime(&stats.download_ms,events[resident?4:2],events[3])==cudaSuccess;
+    }
 
     bool drawTexture(const MeshView& view,const TextureInput& t,bool upload) {
         const int n=view.width*view.height;
@@ -231,14 +341,17 @@ struct Workspace {
         if (count<=0 || !vertices.resize(count) || !screen.resize(max(count,road_count)) ||
             !pixels.resize(pixels_count) || !mask.resize(n) || !road.resize(road_count) ||
             cudaMemsetAsync(pixels.ptr,0xff,pixels_count*sizeof(Fragment),stream)!=cudaSuccess) return false;
+        if (t.pixels && !source.resize(size_t(count)*48)) return false;
         for (int k=0;k<t.cameras;++k) {
+            if (t.pixels && upload && cudaMemcpyAsync(source.ptr+size_t(k)*area*48,t.pixels[k],
+                    size_t(area)*48,cudaMemcpyHostToDevice,stream)!=cudaSuccess) return false;
             if (upload && cudaMemcpyAsync(vertices.ptr+k*area,t.grids[k],area*sizeof(GridVertex),
                                            cudaMemcpyHostToDevice,stream)!=cudaSuccess) return false;
             projectGrid<<<(area+255)/256,256,0,stream>>>(vertices.ptr,nullptr,k*area,t.width,t.height,
                                                        view,screen.ptr);
         }
         triangles<<<(2*count+127)/128,128,0,stream>>>(screen.ptr,t.width,t.height,count,false,
-                                                      view,pixels.ptr,t.reality);
+                                                      view,pixels.ptr,t.reality,t.pixels?source.ptr:nullptr);
         if (t.reality)
             fuseCameras<<<(n+255)/256,256,0,stream>>>(pixels.ptr,n,t.cameras);
         if (road_count) {
@@ -256,6 +369,19 @@ struct Workspace {
     bool draw(const Splat* points,size_t count,const MeshView& view,const TextureInput* texture,
               bool upload,unsigned char* bgr,float* depth_out,unsigned char* from_map) {
         const int n=view.width*view.height;
+        auto* stats=texture ? texture->timings : nullptr;
+        if (stats) {
+            *stats={};
+            if (!mark(0)) return false;
+        }
+        const int nx=(view.width+tileSide-1)/tileSide, ny=(view.height+tileSide-1)/tileSide;
+        const int tiles=nx*ny;
+        // Guard the resident scratch budget, including Buffer growth slack.
+        bool tiled=texture && texture->tiled && count && count<=1000000 && tiles>0 && tiles<=32768;
+        if (tiled && (!projected.resize(count) || !bins.resize(tiles+1) || !ids.resize(size_t(tiles)*binSize))) {
+            if (cudaGetLastError()!=cudaErrorMemoryAllocation) return false;
+            tiled=false;
+        }
         if (!src.resize(count) || !sum.resize(n) || !depth.resize(n) || !image.resize(n) ||
             cudaMemsetAsync(sum.ptr,0,n*sizeof(float4),stream)!=cudaSuccess) return false;
         if (texture && (!support.resize(n) ||
@@ -264,22 +390,130 @@ struct Workspace {
         if (count) {
             if (upload && cudaMemcpyAsync(src.ptr,points,sizeof(Splat)*count,cudaMemcpyHostToDevice,
                                           stream)!=cudaSuccess) return false;
+            if (tiled) {
+                if (cudaMemsetAsync(bins.ptr,0,(tiles+1)*sizeof(int),stream)!=cudaSuccess) return false;
+                binFootprints<<<(count+127)/128,128,0,stream>>>(src.ptr,count,view,
+                    projected.ptr,bins.ptr,ids.ptr,nx,tiles);
+                renderBins<<<dim3(nx,ny),tileSide*tileSide,0,stream>>>(projected.ptr,bins.ptr,ids.ptr,
+                    view.width,view.height,depth.ptr,sum.ptr,support.ptr);
+            }
+            // A grid-wide counter lets these kernels exit on device if no
+            // bin overflowed. Only overflowing pixels use atomic blending.
             splat<false><<<(count+127)/128,128,0,stream>>>(src.ptr,count,view,texture!=nullptr,
-                                                           depth.ptr,sum.ptr,support.ptr);
+                                                           depth.ptr,sum.ptr,support.ptr,
+                                                           tiled?projected.ptr:nullptr,bins.ptr,nx,tiles);
             splat<true><<<(count+127)/128,128,0,stream>>>(src.ptr,count,view,texture!=nullptr,
-                                                          depth.ptr,sum.ptr,support.ptr);
+                                                          depth.ptr,sum.ptr,support.ptr,
+                                                          tiled?projected.ptr:nullptr,bins.ptr,nx,tiles);
         }
         resolve<<<(n+255)/256,256,0,stream>>>(sum.ptr,n,image.ptr);
         if (cudaGetLastError()!=cudaSuccess) return false;
-        if (texture && (!drawTexture(view,*texture,upload) ||
-            cudaMemcpyAsync(from_map,mask.ptr,n,cudaMemcpyDeviceToHost,stream)!=cudaSuccess)) return false;
+        if (stats && !mark(1)) return false;
+        if (texture && !drawTexture(view,*texture,upload)) return false;
+        if (stats) {
+            if (!mark(2)) return false;
+            stats->tiled=tiled;
+            if (tiled && cudaMemcpyAsync(&stats->overflow_tiles,bins.ptr+tiles,sizeof(int),
+                                         cudaMemcpyDeviceToHost,stream)!=cudaSuccess) return false;
+        }
+        if (!bgr) return true;
+        if (texture && from_map && cudaMemcpyAsync(from_map,mask.ptr,n,cudaMemcpyDeviceToHost,stream)!=cudaSuccess)
+            return false;
         return (!depth_out || cudaMemcpyAsync(depth_out,depth.ptr,n*sizeof(float),
                                               cudaMemcpyDeviceToHost,stream)==cudaSuccess) &&
-               cudaMemcpyAsync(bgr,image.ptr,n*sizeof(uchar3),cudaMemcpyDeviceToHost,stream)==cudaSuccess;
+               cudaMemcpyAsync(bgr,image.ptr,n*sizeof(uchar3),cudaMemcpyDeviceToHost,stream)==cudaSuccess &&
+               (!stats || mark(3));
     }
 };
 
+// Two device-resident histories per display stream. host images may be
+// released immediately after run() returns. Never share history with a
+// recording camera, even when both render on the same thread.
+__global__ void resolveTemporal(TemporalWarp warp, int w, int h, bool blend, bool change,
+        const uchar3* previous, const float* oldDepth, uchar3* image, float* depth,
+        const float* mask,bool stable=false) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=w*h) return;
+    if (mask && mask[i]<1.e20f) { depth[i]=1.e30f; return; }
+    const float d=depth[i];
+    if (!blend || !(d>1 && d<60)) return;
+    const int x=i%w,y=i/w;
+    float p[3];
+    for (int k=0;k<3;++k)
+        p[k]=warp.t[k]+(warp.first[k]+y*warp.dy[k]+x*warp.dx[k])*d;
+    if (!(p[2]>=1)) return;
+    const float scale=warp.focal/p[2];
+    const int u=__float2int_rn((w-1)*.5f+scale*p[0]);
+    const int v=__float2int_rn((h-1)*.5f-scale*p[1]);
+    if (unsigned(u)>=unsigned(w) || unsigned(v)>=unsigned(h)) return;
+    const int j=v*w+u;
+    const float z=oldDepth[j];
+    const float gap=fabsf(z-p[2]);
+    if (!(gap<=(stable?.16f+.045f*d:.07f+.012f*d))) return;
+    const auto a=image[i],b=previous[j];
+    const float db=b.x-a.x,dg=b.y-a.y,dr=b.z-a.z;
+    const float delta=db*db+dg*dg+dr*dr;
+    float weight=.40f*fmaxf(0.f,1-delta/3800.f);
+    if (change && u>0 && v>0 && u+1<w && v+1<h) {
+        const float band=.12f+.02f*d;
+        bool flat=fabsf(oldDepth[j-w]-z)<band && fabsf(oldDepth[j+w]-z)<band &&
+                  fabsf(oldDepth[j-1]-z)<band && fabsf(oldDepth[j+1]-z)<band;
+        if (stable) {
+            // Suppress fine texture shimmer on depth-consistent surfaces.
+            // A large residual at a silhouette is more likely disocclusion.
+            const float threshold=flat?31000.f:9800.f;
+            const float reliable=fminf(1.f,1.6f-gap/(.16f+.045f*d));
+            weight=(flat?.8f:.53f)*reliable*fmaxf(0.f,1-delta/threshold);
+        } else weight=flat ? .55f*fmaxf(0.f,1-delta/5100.f) : weight*.5f;
+    }
+    if (weight>0)
+        image[i]=make_uchar3(__float2int_rn(a.x+weight*db),__float2int_rn(a.y+weight*dg),
+                             __float2int_rn(a.z+weight*dr));
+}
+
+class CudaHistory final:public TemporalDevice {
+    Buffer<uchar3> rgb[2];
+    Buffer<float> z[2],mask;
+    int prev=0;
+    cudaStream_t stream=nullptr;
+public:
+    ~CudaHistory() override { if (stream) cudaStreamDestroy(stream); }
+    bool run(int w,int h,const TemporalWarp& warp,bool blend,bool change,
+             unsigned char* image,const float* depth,const float* limit) override {
+        const size_t n=size_t(w)*h;
+        const int next=1-prev;
+        if (!stream && cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)!=cudaSuccess)
+            return false;
+        if (!rgb[next].resize(n) || !z[next].resize(n) || (limit && !mask.resize(n))) return false;
+        auto copy=[&](void* dst,const void* src,size_t bytes,cudaMemcpyKind direction) {
+            return cudaMemcpyAsync(dst,src,bytes,direction,stream)==cudaSuccess;
+        };
+        bool ok=copy(rgb[next].ptr,image,n*sizeof(uchar3),cudaMemcpyHostToDevice) &&
+                copy(z[next].ptr,depth,n*sizeof(float),cudaMemcpyHostToDevice) &&
+                (!limit || copy(mask.ptr,limit,n*sizeof(float),cudaMemcpyHostToDevice));
+        if (ok) {
+            resolveTemporal<<<(n+255)/256,256,0,stream>>>(warp,w,h,blend,change,rgb[prev].ptr,
+                z[prev].ptr,rgb[next].ptr,z[next].ptr,limit?mask.ptr:nullptr);
+            ok=cudaGetLastError()==cudaSuccess &&
+                (!blend || copy(image,rgb[next].ptr,n*sizeof(uchar3),cudaMemcpyDeviceToHost));
+        }
+        if (cudaStreamSynchronize(stream)!=cudaSuccess || !ok) return false;
+        prev=next;
+        return true;
+    }
+};
+
+#include "resident_display.cuh"
+
 } // namespace
+
+std::shared_ptr<DisplayDevice> makeDisplayDevice() {
+    return std::make_shared<ResidentDisplay>();
+}
+
+std::shared_ptr<TemporalDevice> makeTemporalDevice() {
+    return std::make_shared<CudaHistory>();
+}
 
 bool prepareCuda() {
     // Trigger lazy context creation and PTX compilation before replay starts.
@@ -295,8 +529,9 @@ bool cudaAvailable() {
 
 bool rasterCuda(const Splat* points,size_t count,const MeshView& view,const TextureInput* texture,
                 std::uint64_t upload_id,unsigned char* bgr,float* depth_out,unsigned char* from_map) {
-    if (count>10000000 || (count && !points) || !bgr || (texture && !from_map)) return false;
-    static thread_local Workspace gpu;
+    if (count>10000000 || (count && !points) || !bgr || (texture && !texture->historical && !from_map)) return false;
+    static thread_local Workspace live,history;
+    auto& gpu=texture && texture->historical ? history : live;
     if (!gpu.stream && cudaStreamCreateWithFlags(&gpu.stream,cudaStreamNonBlocking)!=cudaSuccess)
         return false;
     const bool upload=!upload_id || upload_id!=gpu.cached_id;
@@ -304,6 +539,7 @@ bool rasterCuda(const Splat* points,size_t count,const MeshView& view,const Text
     const bool ok=gpu.draw(points,count,view,texture,upload,bgr,depth_out,from_map);
     // Drain pending host transfers on error, too, before callers release their images.
     if (cudaStreamSynchronize(gpu.stream)!=cudaSuccess || !ok) return false;
+    if (texture && texture->timings && !gpu.timings(*texture->timings)) return false;
     gpu.cached_id=upload_id;
     return true;
 }

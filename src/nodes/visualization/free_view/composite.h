@@ -9,9 +9,21 @@ namespace lidar_core::nodes::view {
 
 class NavigationOverlay;
 
+// Lit ego body in the output lens. The contact shadow and visibility
+// still require the final scene depth and are applied during composition.
+struct VehicleLayer {
+    cv::Mat3b color;
+    cv::Mat1f z;
+};
+VehicleLayer prepareVehicle(const Render3DConfig& view,const core::TemporalOccupancyPacket& pose,
+                            float height,const VehicleAsset& asset,VehicleMotion motion,float ambient=1);
+
 float textureScore(const core::TextureKeyframe& frame, const cv::Vec3f& eye);
 
 MeshView meshView(const Render3DConfig& view);
+
+void renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBatch& batch,
+                    cv::Mat& img,cv::Mat1f& depth,TemporalResolve& history);
 
 void composite(const Render3DConfig& view, const core::TemporalOccupancyPacket& pose,
                const CameraSurfaces* surfaces, bool vehicle, cv::Mat1b from_map, cv::Mat& img, cv::Mat1f& depth,
@@ -19,6 +31,7 @@ void composite(const Render3DConfig& view, const core::TemporalOccupancyPacket& 
                const std::vector<core::TextureViews>& tiles = {},
                const NavigationOverlay* navigation = nullptr, float time = -1, TemporalResolve* history=nullptr,
                const VehicleAsset* asset=nullptr, VehicleMotion wheels={},
-               const Render3DConfig* output=nullptr);
+               const Render3DConfig* output=nullptr, bool gpu=false, bool resolved=false,
+               const VehicleLayer* body=nullptr);
 
 } // namespace lidar_core::nodes::view

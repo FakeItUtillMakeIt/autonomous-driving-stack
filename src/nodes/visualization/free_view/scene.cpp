@@ -1,7 +1,9 @@
 #include "scene.h"
+#include "3rd_party/log_mgr/log_mgr.h"
 #include "composite.h"
 #include "raster.h"
 #include <algorithm>
+#include <future>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
@@ -85,9 +87,19 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
         if (surfaces || camera.ego_vehicle) depth.create(img.size());
         auto mesh=meshView(view);
         const bool textured=surfaces && !surfaces->grids.empty();
+        const bool resident=gpu && textured && history && surfaces->version>=58 && surfaces->reality;
+        std::future<VehicleLayer> body;
+        if (resident && camera.ego_vehicle && camera.vehicle) {
+            const float height=simulation_time<0 ? -surfaces->plane[2] : 1.84f;
+            body=std::async(std::launch::async,[&,height,motion=history->wheels] {
+                return prepareVehicle(output,pose,height,*camera.vehicle,motion,surfaces->ego_light);
+            });
+        }
         if (gpu && (!points->empty() || textured)) {
+            RasterTimings stats;
             TextureInput texture{};
             std::vector<const void*> grids;
+            std::vector<const unsigned char*> pixels;
             if (textured) {
                 static_assert(sizeof(GridVertex)==sizeof(SurfaceVertex) &&
                               offsetof(SurfaceVertex,bgr)==offsetof(GridVertex,b));
@@ -100,11 +112,33 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 const auto& road=surfaces->road;
                 texture={grids.data(),int(grids.size()),surfaces->width,surfaces->height,
                          road.data,road.cols,road.rows,surfaces->reality};
-                from_map.create(img.size());
+                for (const auto& mat:surfaces->pixels) {
+                    if (mat.cols!=4*surfaces->width || mat.rows!=4*surfaces->height || !mat.isContinuous())
+                        throw std::runtime_error("Invalid texture dimensions");
+                    pixels.push_back(mat.data);
+                }
+                if (pixels.size()==grids.size()) texture.pixels=pixels.data();
+                if (!resident) from_map.create(img.size());
+                texture.tiled=surfaces->tiled;
+                if (surfaces->version>=35) texture.timings=&stats;
             }
-            if (!rasterCuda(points->data(),points->size(),mesh,textured?&texture:nullptr,
+            if (resident) {
+                DisplayBatch batch{};
+                batch.points=points->data(); batch.count=points->size();
+                batch.live=texture; batch.camera=mesh;
+                batch.frame=pose.frame_id; batch.pose_source=int(pose.pose_source);
+                batch.id=upload_id;
+                batch.temporal=camera.taa;
+                batch.sample_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                    sample_time.time_since_epoch()).count();
+                renderResident(view,*surfaces,batch,img,depth,*history);
+            } else if (!rasterCuda(points->data(),points->size(),mesh,textured?&texture:nullptr,
                             upload_id,img.data,depth.ptr<float>(),from_map.data))
                 throw std::runtime_error("CUDA rasterization failed, try view3d_device=cpu");
+            if (texture.timings)
+                LOG_INFO_FMT("[RenderCost] frame={} tiled={} overflow={} gaussian_ms={:.3f} texture_ms={:.3f} download_ms={:.3f}",
+                             pose.frame_id,stats.tiled,stats.overflow_tiles,stats.gaussian_ms,
+                             stats.texture_ms,stats.download_ms);
         } else {
             img.setTo(cv::Scalar(16,12,12));
             if (!depth.empty()) depth.setTo(1.e30f);
@@ -115,11 +149,13 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 if (projectSplat(p,mesh,textured,footprint)) pts.push_back(footprint);
             if (!pts.empty()) rasterCpu(pts,img,depth);
         }
+        const auto layer=body.valid() ? body.get() : VehicleLayer{};
         if (surfaces || camera.ego_vehicle || perception || navigation)
             composite(view,pose,surfaces.get(),camera.ego_vehicle,from_map,img,depth,
                       perception.get(),camera.layers,texture_tiles,navigation.get(),simulation_time,
                       camera.taa ? history : nullptr,camera.vehicle.get(),
-                      history ? history->wheels : VehicleMotion{}, &output);
+                      history ? history->wheels : VehicleMotion{}, &output, gpu,resident,
+                      layer.z.empty() ? nullptr : &layer);
         else cv::putText(img,"Gaussian frame "+std::to_string(pose.frame_id),{8,18},
                     cv::FONT_HERSHEY_SIMPLEX,.5,{230,230,235},1,cv::LINE_AA);
         if (camera.supersample>1)

@@ -2,6 +2,7 @@
 
 #include "nodes/visualization/gaussian/splat.h"
 #include <cstddef>
+#include <memory>
 #include <cmath>
 #include <cstdint>
 
@@ -133,6 +134,11 @@ __host__ __device__
 inline bool badBridge(float lo,float hi,float span,float focal,
                       int a=0,int b=0,int c=0) {
     // SurfaceVertex::Class is packed in byte 19 on both CPU and CUDA.
+    // Vegetation, slender objects, moving silhouettes and curb boundaries.
+    if ((a==8 || b==8 || c==8) && (a!=b || a!=c) && hi-lo>.05f+.01f*lo) return true;
+    if ((a==5 || b==5 || c==5 || a==6 || b==6 || c==6) &&
+        (hi-lo>.045f+.016f*lo || span>fmaxf(4.f,.007f*focal))) return true;
+    if ((a==10 || b==10 || c==10) && hi-lo>.09f+.027f*lo && span>4.f) return true;
     if ((a==3 || b==3 || c==3) && (hi-lo>.06f+.012f*lo ||
         span>fmaxf(4.f,.007f*focal))) return true;
     if ((a==4 || b==4 || c==4) && (a==1 || b==1 || c==1)) return true;
@@ -160,13 +166,78 @@ inline float surfaceWeight(float z,float nearest,float quality) {
     return quality*fmaxf(0.f,1.f-delta*delta);
 }
 
+// Perspective-correct source coordinates: interpolate homogeneous image
+// coordinates, then divide by source depth. Both CPU and CUDA read packed BGR.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline unsigned sampleSource(const unsigned char* data,int w,int h,float u,float v) {
+    u=fmaxf(0,fminf(w-1.001f,u));
+    v=fmaxf(0,fminf(h-1.001f,v));
+    const int x=int(u),y=int(v);
+    const float a=u-x,b=v-y;
+    auto* p=data+3*(y*w+x);
+    unsigned color=0;
+    for (int j=0;j<3;++j) {
+        const float top=p[j]+a*(p[3+j]-p[j]);
+        const float bot=p[3*w+j]+a*(p[3*w+3+j]-p[3*w+j]);
+        color|=unsigned(top+b*(bot-top)+.5f)<<(8*j);
+    }
+    return color;
+}
+
+struct RasterTimings {
+    float gaussian_ms=0,texture_ms=0,download_ms=0;
+    int overflow_tiles=0;
+    bool tiled=false;
+};
+
 struct TextureInput {
     const void* const* grids;
     int cameras,width,height;
     const unsigned char* road;
     int road_width,road_height;
     bool reality=false;
+    bool historical=false;
+    const unsigned char* const* pixels=nullptr;
+    bool tiled=false;
+    RasterTimings* timings=nullptr;
 };
+
+
+// Native-resolution display. Inputs remain borrowed for the duration of
+// render(). One instance owns one stream's history and immutable GPU caches.
+struct DisplayBatch {
+    MeshView camera{};
+    const Splat* points=nullptr;
+    size_t count=0;
+    TextureInput live{},past{};
+    uint64_t id=0,history_id=0,frame=0;
+    int pose_source=0;
+    int64_t sample_us=0;
+    bool temporal=true;
+    const float* limit=nullptr;
+    float sky[6][9]{};
+    int sky_count=0;
+};
+struct DisplayStats {
+    int missing=0,reprojected=0,bracketed=0,sky=0;
+};
+struct DisplayDevice {
+    virtual ~DisplayDevice()=default;
+    virtual bool render(const DisplayBatch&,unsigned char* bgr,float* depth,DisplayStats&)=0;
+};
+std::shared_ptr<DisplayDevice> makeDisplayDevice();
+
+struct TemporalWarp {
+    float t[3],first[3],dx[3],dy[3],focal;
+};
+struct TemporalDevice {
+    virtual ~TemporalDevice()=default;
+    virtual bool run(int w,int h,const TemporalWarp& warp,bool blend,bool change,
+                     unsigned char* image,const float* depth,const float* limit)=0;
+};
+std::shared_ptr<TemporalDevice> makeTemporalDevice();
 
 bool cudaAvailable();
 bool prepareCuda();

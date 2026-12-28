@@ -1,4 +1,5 @@
 #include "timeline.h"
+#include "nodes/visualization/gaussian/camera_surface.h"
 #include "temporal_resolve.h"
 #include "local_map.h"
 #include <condition_variable>
@@ -41,6 +42,7 @@ public:
             throw std::invalid_argument("navigation overlay requires route and trajectory CSV");
         const double hz=j.value("view3d_render_hz",0.);
         const int delay=j.value("view3d_delay_ms",200);
+        adaptive_=hz>0 && j.value("view3d_adaptive_delay",false);
         if (hz!=0 && (!(hz>=1 && hz<=240) || delay<0 || delay>2000 || history_<2))
             throw std::invalid_argument("invalid real-time render rate, delay or history");
         paced_=hz!=0;
@@ -132,6 +134,7 @@ public:
         }
         if (interactive_ || paced_) {
             maps_=0;
+            lag_={};
             pending_=false;
             accepting_=true;
             std::promise<bool> ready;
@@ -249,6 +252,10 @@ public:
             static std::atomic<std::uint64_t> next_upload{1};
             scene->upload_id=next_upload.fetch_add(1,std::memory_order_relaxed);
             scene->queued=now;
+            if (adaptive_) {
+                if (frames_.empty() || scene->reset_map) lag_={};
+                lag_.observe(now-scene->sample_time,delay_);
+            }
             frames_.push_back(scene);
             if (frames_.size()>size_t(history_)) frames_.pop_front();
             if (paced_ && freshness_)
@@ -331,7 +338,7 @@ private:
         Scene displayed;
         bool paused=false, started=false;
         int step=0;
-        uint64_t rendered=0,missed=0,interpolated=0;
+        uint64_t rendered=0,missed=0,interpolated=0,coasted=0;
         Clock::time_point deadline{},last_tick{},first_done{},last_done{};
         double total_ms=0;
         std::uint64_t last_profiled=0;
@@ -346,7 +353,7 @@ private:
             started=true;
             while (running_) {
                 Scene scene;
-                bool draw=false,between=false;
+                bool draw=false,between=false,keep_ticking=false;
                 auto tick=Clock::now();
                 {
                     std::unique_lock<std::mutex> lock(queue_);
@@ -355,7 +362,7 @@ private:
                             changed_.wait(lock,[&]{return !running_ || pending_.load();});
                         if (!running_) break;
                         if (deadline==Clock::time_point{} && !frames_.empty())
-                            deadline=frames_.front()->sample_time+delay_;
+                            deadline=frames_.front()->sample_time+(adaptive_?lag_.lag:delay_);
                         if (deadline!=Clock::time_point{}) {
                             changed_.wait_until(lock,deadline,[&]{return !running_;});
                             if (!running_) break;
@@ -371,8 +378,20 @@ private:
                     }
                     if (!frames_.empty()) {
                         if (paced_ && !paused) {
-                            const auto target=tick-delay_;
+                            const auto& newest=*frames_.back();
+                            const bool native=adaptive_ && newest.surfaces && newest.surfaces->version>=58;
+                            // A late map must not use up the entire camera
+                            // interpolation interval before its first draw.
+                            auto target=tick-(adaptive_?lag_.lag:delay_);
+                            if (native) target=std::min(target,newest.sample_time+
+                                std::clamp<Clock::duration>(tick-newest.queued,Clock::duration::zero(),std::chrono::milliseconds(85)));
                             scene=sampleScene(frames_,target,between);
+                            if (adaptive_) {
+                                const auto latest=frames_.back()->sample_time;
+                                keep_ticking=native ? tick-newest.queued<std::chrono::milliseconds(74)
+                                    : target<latest+std::chrono::milliseconds(60);
+                                if (coastCamera(scene,frames_,target)) ++coasted;
+                            }
                             draw=pending_ || ctrl.dirty || ctrl.camera.rotating;
                             const auto source=std::find_if(frames_.begin(),frames_.end(),
                                 [&](const auto& p){return p->pose.frame_id==scene.pose.frame_id;});
@@ -415,7 +434,7 @@ private:
                         last_done=write_done;
                         if (!rendered) first_done=last_done;
                         // Report the first output using this snapshot, not every interpolated pose.
-                        if (!interactive_ && scene.upload_id!=last_profiled &&
+                        if (!paused && scene.upload_id!=last_profiled &&
                             scene.dispatch_time!=Clock::time_point{}) {
                             last_profiled=scene.upload_id;
                             auto ms=[](Clock::duration d) {
@@ -433,7 +452,8 @@ private:
                         interpolated+=between;
                         total_ms+=std::chrono::duration<double,std::milli>(last_done-begin).count();
                         std::lock_guard<std::mutex> lock(queue_);
-                        if (scene.sample_time>=frames_.back()->sample_time) pending_=false;
+                        if (!keep_ticking && scene.upload_id==frames_.back()->upload_id &&
+                            scene.sample_time>=frames_.back()->sample_time) pending_=false;
                     }
                 }
                 if (!interactive_) continue;
@@ -459,6 +479,8 @@ private:
             accepting_=false;
             pending_=false;
             const double seconds=std::chrono::duration<double>(last_done-first_done).count();
+            if (adaptive_) LOG_INFO_FMT("[DisplayLag] coasted={} final_ms={:.2f}",coasted,
+                std::chrono::duration<double,std::milli>(lag_.lag).count());
             const double span=std::chrono::duration<double>(last_map_-first_map_).count();
             LOG_INFO_FMT("[FreeView] maps={} map_hz={:.2f} rendered={} render_hz={:.2f} interpolated={} missed={} avg_ms={:.2f}",
                          maps_,span>0?(maps_-1)/span:0.,rendered,seconds>0?(rendered-1)/seconds:0.,
@@ -486,7 +508,8 @@ private:
     TemporalResolve record_history_;
     int inset_size_=0;
     PerceptionHistory perception_;
-    bool freshness_=false, paced_=false, accepting_=false;
+    DisplayLag lag_;
+    bool adaptive_=false, freshness_=false, paced_=false, accepting_=false;
     std::condition_variable changed_;
     std::atomic<bool> pending_{false};
     RenderClock::duration interval_{},delay_{};

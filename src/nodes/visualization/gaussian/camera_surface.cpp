@@ -1,8 +1,85 @@
 #include "camera_surface.h"
+#include "anchor_surface.h"
+#include "joint_depth.h"
+#include "observed_depth.h"
+#include "3rd_party/log_mgr/log_mgr.h"
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 
 namespace lidar_core::nodes::view {
+std::vector<const TextureFrame*> CameraSurfaces::select(cv::Vec3f eye,cv::Vec3f forward) const {
+    std::vector<std::pair<float,const TextureFrame*>> matches;
+    for (const auto& frame:candidates) {
+        const float cosine=forward.dot(frame->forward);
+        const auto delta=frame->eye-eye;
+        if (cosine<.45f || delta.dot(delta)>100) continue;
+        const float distance=delta.dot(delta)+24*(1-cosine);
+        matches.emplace_back(distance,frame.get());
+    }
+    std::sort(matches.begin(),matches.end(),[](auto& a,auto& b){ return a.first<b.first; });
+    std::vector<const TextureFrame*> result;
+    for (const auto& item:matches) {
+        if (!result.empty() && cv::norm(item.second->eye-result.front()->eye)<.65 &&
+            item.second->forward.dot(result.front()->forward)>.94f) continue;
+        result.push_back(item.second);
+        if (result.size()==2) break;
+    }
+    return result;
+}
+
+// Project synchronized fused semantic voxels onto the depth grid. Keep geometric
+// labels for unknown voxels and avoid assigning sky to distant physical obstacles.
+std::array<size_t,11> CameraSurfaces::segment(const core::OccupancyPacket& occ,
+        const core::Transform4f& t,const std::vector<core::CameraColorObservation>& cams) {
+    std::array<size_t,11> counts{};
+    if (!occ.gridValid() || occ.classes.size()!=occ.cellCount() || grids.size()!=cams.size()) return counts;
+    using S=SurfaceVertex;
+    const cv::Matx33f inv(t[0],t[4],t[8],t[1],t[5],t[9],t[2],t[6],t[10]);
+    const cv::Vec3f center(t[3],t[7],t[11]),origin(occ.origin_x,occ.origin_y,occ.origin_z);
+    const float scale=1/occ.voxel_size;
+    sky.resize(grids.size());
+    std::vector<std::array<size_t,11>> sums(grids.size());
+    cameraBatch(int(grids.size()),true,[&](cv::Range range) {
+      for (int k=range.start;k<range.end;++k) {
+        const cv::Matx34f proj(cams[k].projection.data());
+        auto& view=sky[k];
+        view.rays=proj.get_minor<3,3>(0,0)*inv;
+        view.mask=cv::Mat1b(height,width,uchar(0));
+        for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
+            auto& v=grids[k][y*width+x];
+            const auto p=inv*(v.world-center);
+            const auto a=(p-origin)*scale;
+            int label=0;
+            if (v.camera_z>0 && a[0]>=0 && a[0]<occ.width && a[1]>=0 && a[1]<occ.height &&
+                a[2]>=0 && a[2]<occ.depth)
+                label=occ.classes[occ.cellIndex(int(a[0]),int(a[1]),int(a[2]))];
+            if (label>=1 && label<=8) v.kind=S::Traffic;
+            else if (label==15) v.kind=S::Foliage;
+            else if (label==16 || label==18 || label==19) v.kind=S::Thin;
+            else if (label==13 || label==14) v.kind=S::Structure;
+            else if (label==11 || label==12 || label==17) v.kind=S::Curb;
+            else if ((label==9 || label==10) &&
+                std::abs(p[2]-plane.dot(cv::Vec3f(p[0],p[1],1)))<.18f) v.kind=S::Ground;
+            else if (!label && !pixels.empty() && y<height*.43f && (v.camera_z==0 || v.camera_z>35)) {
+                const auto c=pixels[k](4*y+1,4*x+1);
+                if (c[0]>153 && c[1]>135 && c[0]+9>=c[2] && c[1]<c[0]+10) view.mask(y,x)=255;
+            }
+        }
+        // Retain bright sky regions connected to the top edge only.
+        for (int x=0;x<width;++x) if (view.mask(0,x)==255)
+            cv::floodFill(view.mask,{x,0},cv::Scalar(128));
+        cv::compare(view.mask,128,view.mask,cv::CMP_EQ);
+        for (int i=0;i<width*height;++i) {
+            auto& v=grids[k][i];
+            if (view.mask.data[i]) { v.kind=S::Sky; v.camera_z=0; }
+            ++sums[k][v.kind];
+        }
+      }
+    });
+    for (const auto& sum:sums) for (size_t j=0;j<sum.size();++j) counts[j]+=sum[j];
+    return counts;
+}
+
 void CameraSurfaces::setOccluders(const core::Transform4f& pose,
                                   const std::vector<core::Detection>& boxes) {
     occluders.clear();
@@ -98,16 +175,148 @@ void refineEdges(cv::Mat1f& inv,const cv::Mat1f& anchors,const cv::Mat3b& rgb) {
         if (weight>0) d=(d*1.5f+sum)/(1.5f+weight);
     }
 }
+// Source-camera inverse depth corrected by sparse residuals. Accumulate into a
+// separate buffer so no estimated sample can become a new measurement.
+using DepthStats=CameraSurfaces::DepthStats;
+int rgbDistance(const cv::Vec3b& a,const cv::Vec3b& b) {
+    return std::abs(a[0]-b[0])+std::abs(a[1]-b[1])+std::abs(a[2]-b[2]);
+}
+void guideDepth(cv::Mat1f& inv,const cv::Mat1f& anchors,const cv::Mat1b& live,
+                const cv::Mat3b& rgb,cv::Mat1f& trust,DepthStats& stats) {
+    const int w=inv.cols,h=inv.rows;
+    trust=cv::Mat1f(inv.size(),0.f);
+    cv::Mat1f residual(inv.size(),0.f);
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const float z=anchors(y,x);
+        if (!(z>0)) continue;
+        const bool fresh=live(y,x)!=0;
+        const float d=inv(y,x);
+        // Never promote history into a new occluded region. A large error at
+        // a live return can also indicate subpixel foreground/background mixing.
+        if (!(d>0) || std::abs(d*z-1)>(fresh ? .16f:.045f)) continue;
+        if (fresh) ++stats.live;
+        else ++stats.temporal;
+        const float delta=1/z-d;
+        const auto c=rgb(y,x);
+        for (int j=std::max(0,y-1);j<=std::min(h-1,y+1);++j)
+            for (int i=std::max(0,x-1);i<=std::min(w-1,x+1);++i) {
+                const int r=(i-x)*(i-x)+(j-y)*(j-y);
+                const float q=inv(j,i);
+                if (!(q>0) || std::abs(q-d)>.045f*d || (r && live(j,i))) continue;
+                const int dc=rgbDistance(c,rgb(j,i));
+                if (dc>78) continue;
+                const float weight=(fresh ? 1.f:.19f)*(r ? .75f/r:4.f)/
+                                   (1.f+.0015f*dc*dc);
+                residual(j,i)+=delta*weight;
+                trust(j,i)+=weight;
+            }
+    }
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        float& d=inv(y,x);
+        if (d>0) {
+            // Mono depth keeps unit weight. A direct hit carries more weight
+            // than a nearby residual or a reprojected historical return.
+            d+=residual(y,x)/(1.f+trust(y,x));
+            continue;
+        }
+        if (live(y,x)) {
+            d=1/anchors(y,x);
+            trust(y,x)=4.f;
+            ++stats.live;
+        } else {
+            // Only bridge a hole bracketed by two live, same-surface samples.
+            // Never follow another filled pixel across the silhouette.
+            for (int axis=0;axis<2 && !d;++axis) {
+                const int dx=axis==0,dy=axis==1;
+                float ends[2]={};
+                int steps[2]={};
+                for (int side=0;side<2;++side) {
+                    const int sign=side ? 1:-1;
+                    for (int k=1;k<=3;++k) {
+                        const int i=x+sign*k*dx,j=y+sign*k*dy;
+                        if (i<0 || j<0 || i>=w || j>=h ||
+                            rgbDistance(rgb(y,x),rgb(j,i))>60) break;
+                        if (!live(j,i)) continue;
+                        ends[side]=anchors(j,i);
+                        steps[side]=k;
+                        break;
+                    }
+                }
+                if (ends[0]>0 && ends[1]>0 &&
+                    std::abs(ends[0]-ends[1])<.055f*std::min(ends[0],ends[1])) {
+                    d=(steps[0]/ends[1]+steps[1]/ends[0])/(steps[0]+steps[1]);
+                    trust(y,x)=1.f;
+                }
+            }
+        }
+        if (d>0) ++stats.filled;
+    }
+}
+
+// Project source rays into an immutable aligned depth layer. Source and target
+// optical Z are generally different. Solve Zt = ray.z * Zs + offset.z before
+// comparing or fusing values, even when the camera baselines are nonzero.
+void crossCheck(cv::Mat1f& inv,const cv::Mat3b& rgb,const cv::Mat1f& trust,
+                const cv::Matx33f& inverse,const cv::Vec3f& origin,
+                const std::vector<core::CameraColorObservation>& cams,size_t index,
+                const cv::Mat& depth_cm,DepthStats& stats) {
+    const int w=inv.cols,h=inv.rows;
+    for (size_t k=0;k<cams.size();++k) {
+        const auto& other=cams[k];
+        if (k==index || !other.rgb || other.width/4!=w || other.height/4!=h) continue;
+        const cv::Matx34f p(other.projection.data());
+        const auto m=p.get_minor<3,3>(0,0);
+        const auto a=m*inverse;
+        const auto t=m*origin+cv::Vec3f(p(0,3),p(1,3),p(2,3));
+        // Cull camera pairs separated by any target frustum plane.
+        int reject=31;
+        for (float z:{2.f,45.f}) for (int y:{0,h-1}) for (int x:{0,w-1}) {
+            const auto q=(a*cv::Vec3f(4*x+1.5f,4*y+1.5f,1))*z+t;
+            reject &= (q[2]<1 ? 1:0)|(q[0]<0 ? 2:0)|(q[1]<0 ? 4:0)|
+                      (q[0]>=4*w*q[2] ? 8:0)|(q[1]>=4*h*q[2] ? 16:0);
+        }
+        if (reject) continue;
+        const cv::Mat1w layer=depth_cm.rowRange(k*h,(k+1)*h);
+        for (int y=0;y<h;++y) {
+            const auto base=a*cv::Vec3f(1.5f,4*y+1.5f,1);
+            const auto step=a*cv::Vec3f(4,0,0);
+            for (int x=0;x<w;++x) {
+                float& d=inv(y,x);
+                if (!(d>1/45.f && d<.5f) || trust(y,x)>=4) continue;
+                const auto ray=base+step*float(x);
+                if (ray[2]<.3f) continue;
+                const auto q=ray+t*d;
+                if (!(q[2]>d && q[0]>=0 && q[1]>=0 && q[0]<4*w*q[2] && q[1]<4*h*q[2])) continue;
+                const int u=int(q[0]/q[2]),v=int(q[1]/q[2]);
+                if (u>=4*w || v>=4*h) continue;
+                const float z=.01f*layer(v/4,u/4);
+                if (!(z>1)) continue;
+                const float error=std::abs(z*d-q[2]);
+                const float limit=.045f*q[2]+.06f*d;
+                const auto* pixel=other.rgb+3*(v*other.width+u);
+                const int dc=rgbDistance(rgb(y,x),cv::Vec3b(pixel[0],pixel[1],pixel[2]));
+                // Reject occlusions, disocclusions and unmatched colours.
+                if (error>=limit || dc>90 || z-t[2]<=0) { ++stats.rejected; continue; }
+                const float measured=ray[2]/(z-t[2]);
+                if (std::abs(measured-d)>.06f*d) { ++stats.rejected; continue; }
+                const float wgt=.6f*(1-error/limit)/(1+trust(y,x)+.0006f*dc*dc);
+                d+=(measured-d)*(wgt/(1+wgt));
+                ++stats.cross_view;
+            }
+        }
+    }
+}
 } // namespace
 
 CameraSurfaces buildSurfaces(const std::vector<core::CameraColorObservation>& cameras,
         const std::vector<core::PointXYZI>& cloud, const core::Transform4f& pose,
-        const cv::Mat& depth_cm, float sensor_height, bool reality,int version) {
+        const cv::Mat& depth_cm, float sensor_height, bool reality,int version,
+        const std::vector<core::PointXYZI>& prior,const std::vector<core::Detection>& boxes) {
     if (cameras.empty()) return {};
     const int w=cameras.front().width/4,h=cameras.front().height/4;
     if (w<2 || h<2) return {};
     CameraSurfaces out;
-    out.width=w; out.height=h; out.reality=reality; out.layered=version>=12;
+    out.width=w; out.height=h; out.reality=reality; out.layered=version>=12; out.version=version;
     const auto plane=roadPlane(cloud,sensor_height);
     out.plane=plane;
     const cv::Vec3f normal(-plane[0],-plane[1],1);
@@ -116,35 +325,14 @@ CameraSurfaces buildSurfaces(const std::vector<core::CameraColorObservation>& ca
     // Each camera writes one preallocated slot. Preserve manifest order,
     // including when a camera fails calibration and is skipped.
     out.grids.resize(cameras.size());
-    auto buildCamera = [&](size_t i) {
-        const auto& cam=cameras[i];
-        if (!cam.rgb || cam.width/4!=w || cam.height/4!=h) return;
-        const cv::Matx34f p(cam.projection.data());
-        cv::Matx33f inverse;
-        if (!cv::invert(p.get_minor<3,3>(0,0),inverse)) return;
-        const cv::Vec3f origin=-(inverse*cv::Vec3f(p(0,3),p(1,3),p(2,3)));
-        cv::Mat1f inv;
-        if (dense && cv::countNonZero(depth_cm.rowRange(i*h,(i+1)*h))) {
-            auto layer=depth_cm.rowRange(i*h,(i+1)*h);
-            cv::divide(100.,layer,inv,CV_32F);
-            inv.setTo(0,layer==0);
-        } else inv=lidarDepth(cam,cloud,{w,h},sensor_height);
-        cv::Mat rgb(cam.height,cam.width,CV_8UC3,const_cast<uint8_t*>(cam.rgb)), reduced;
-        cv::resize(rgb(cv::Rect(0,0,w*4,h*4)),reduced,{w,h},0,0,cv::INTER_AREA);
-        cv::Mat1f anchors;
-        if (version>=11) {
-            // Direct z-buffered LiDAR samples. Do not smooth across an image edge.
-            anchors=cv::Mat1f(h,w,0.f);
-            for (const auto& q:cloud) {
-                float u,v,z;
-                if (isVehicleReturn(q.x,q.y,q.z,sensor_height) ||
-                    !core::projectLidarPoint(cam.projection,q.x,q.y,q.z,u,v,z) ||
-                    !(z>1.5f && z<38 && u>=0 && u<4*w && v>=0 && v<4*h)) continue;
-                auto& a=anchors(int(v)/4,int(u)/4);
-                if (!a || z<a) a=z;
-            }
-            refineEdges(inv,anchors,reduced);
-        }
+    if (version>=23) out.pixels.resize(cameras.size());
+    std::vector<DepthStats> stats(cameras.size());
+    std::vector<size_t> corrected(cameras.size()),matches(cameras.size());
+    const bool joint=version>=42 && dense && cameras.size()>1;
+    std::vector<DepthView> layers(joint?cameras.size():0);
+    auto emitGrid = [&](size_t i,const cv::Mat1f& inv,const cv::Mat1f& anchors,
+                        const cv::Mat& reduced,const cv::Matx33f& inverse,const cv::Vec3f& origin,
+                        const cv::Mat1f& trust) {
         auto& grid=out.grids[i];
         grid.resize(size_t(w)*h);
         for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
@@ -154,8 +342,14 @@ CameraSurfaces buildSurfaces(const std::vector<core::CameraColorObservation>& ca
             float z=inv(y,x)>0 ? 1/inv(y,x) : 0;
             // Regularize the road where estimated depth agrees with the ground.
             const bool nearRoad=ground>1 && ground<32 && (!z || z>.87f*ground);
-            const bool blocked=version>=11 && anchors(y,x)>0 && anchors(y,x)<ground*.92f;
-            const bool road=nearRoad && !blocked &&
+            const bool blocked=version>=11 && anchors(y,x)>0 && anchors(y,x)<ground*.92f &&
+                (version<41 || z<ground*.96f);
+            // Stabilize metric paint and asphalt on the fitted road. Keep
+            // direct hits and any measured curb above the road untouched.
+            const bool pavement=version>=56 && dense && trust(y,x)<7.f &&
+                std::abs((z-ground)*slope)<.115f && (!anchors(y,x) ||
+                std::abs((anchors(y,x)-ground)*slope)<.115f);
+            const bool road=nearRoad && !blocked && (version<52 || !dense || trust(y,x)<.55f || pavement) &&
                 (version<11 || !z || z<ground*1.18f || ground<9);
             if (road) z=ground;
             if (!reality && !z && y<h/2) z=65;
@@ -186,9 +380,112 @@ CameraSurfaces buildSurfaces(const std::vector<core::CameraColorObservation>& ca
             }
         }
     };
-    cv::parallel_for_(cv::Range(0,int(cameras.size())), [&](const cv::Range& r) {
+    auto buildCamera = [&](size_t i) {
+        const auto& cam=cameras[i];
+        if (!cam.rgb || cam.width/4!=w || cam.height/4!=h) return;
+        const cv::Matx34f p(cam.projection.data());
+        cv::Matx33f inverse;
+        if (!cv::invert(p.get_minor<3,3>(0,0),inverse)) return;
+        const cv::Vec3f origin=-(inverse*cv::Vec3f(p(0,3),p(1,3),p(2,3)));
+        cv::Mat1f inv;
+        if (dense && cv::countNonZero(depth_cm.rowRange(i*h,(i+1)*h))) {
+            auto layer=depth_cm.rowRange(i*h,(i+1)*h);
+            cv::divide(100.,layer,inv,CV_32F);
+            inv.setTo(0,layer==0);
+        } else inv=lidarDepth(cam,cloud,{w,h},sensor_height);
+        cv::Mat rgb(cam.height,cam.width,CV_8UC3,const_cast<uint8_t*>(cam.rgb)), reduced;
+        const cv::Mat crop=rgb(cv::Rect(0,0,w*4,h*4));
+        if (version>=23) cv::cvtColor(crop,out.pixels[i],cv::COLOR_RGB2BGR);
+        cv::resize(crop,reduced,{w,h},0,0,cv::INTER_AREA);
+        cv::Mat1f anchors,trust;
+        cv::Mat1b live,blocked;
+        if (version>=11) {
+            // Direct z-buffered LiDAR samples. Do not smooth across an image edge.
+            anchors=cv::Mat1f(h,w,0.f);
+            for (const auto& q:cloud) {
+                float u,v,z;
+                if (isVehicleReturn(q.x,q.y,q.z,sensor_height) ||
+                    !core::projectLidarPoint(cam.projection,q.x,q.y,q.z,u,v,z) ||
+                    !(z>1.5f && z<(version>=32 ? 64:38) && u>=0 && u<4*w && v>=0 && v<4*h)) continue;
+                auto& a=anchors(int(v)/4,int(u)/4);
+                if (!a || z<a) a=z;
+            }
+            if (version>=32) cv::compare(anchors,0,live,cv::CMP_GT);
+            if (version>=52 && dense) {
+                blocked=motionHull(cam,boxes,inv.size());
+                // ScanWindow is newest first. Preserve fresh returns over
+                // stale ones and never replace the current z-buffer.
+                for (const auto& q:prior) {
+                    float u,v,z;
+                    if (!core::projectLidarPoint(cam.projection,q.x,q.y,q.z,u,v,z) ||
+                        !(z>1.5f && z<64 && u>=0 && v>=0 && u<4*w && v<4*h)) continue;
+                    const int x=int(u)/4,y=int(v)/4;
+                    if (!anchors(y,x) && !blocked(y,x)) anchors(y,x)=z;
+                }
+            } else if (!prior.empty()) {
+                cv::Mat1f past(h,w,0.f);
+                for (const auto& q:prior) {
+                    float u,v,z;
+                    if (!core::projectLidarPoint(cam.projection,q.x,q.y,q.z,u,v,z) ||
+                        !(z>2 && z<64 && u>=0 && v>=0 && u<4*w && v<4*h)) continue;
+                    const int x=int(u)/4,y=int(v)/4;
+                    const float gate=version>=41?.21f:version>=32?.045f:.06f;
+                    if (anchors(y,x)>0 || (version>=32 && !(inv(y,x)>0)) ||
+                        (inv(y,x)>0 && std::abs(z*inv(y,x)-1)>gate)) continue;
+                    auto& old=past(y,x);
+                    if (!old || z<old) old=z;
+                }
+                for (int y=0;y<h;++y) for (int x=0;x<w;++x) if (past(y,x)>0) {
+                    anchors(y,x)=past(y,x);
+                    if (!inv(y,x)) inv(y,x)=1/past(y,x);
+                }
+            }
+            if (version>=52 && dense) {
+                corrected[i]=observedDepth(inv,anchors,live,reduced,blocked,trust,stats[i],version>=58);
+            } else if (version>=32) {
+                guideDepth(inv,anchors,live,reduced,trust,stats[i]);
+                if (dense && !joint) crossCheck(inv,reduced,trust,inverse,origin,cameras,i,depth_cm,stats[i]);
+                if (version>=41 && dense)
+                    corrected[i]=anchorSurface(inv,anchors,live,reduced);
+            } else refineEdges(inv,anchors,reduced);
+        }
+        if (joint) {
+            layers[i]={inv,anchors,trust,live,reduced,inverse,p.get_minor<3,3>(0,0),origin,blocked};
+        } else {
+            emitGrid(i,inv,anchors,reduced,inverse,origin,trust);
+        }
+    };
+    cameraBatch(int(cameras.size()),version>=21, [&](const cv::Range& r) {
         for (int i=r.start;i<r.end;++i) buildCamera(i);
-    }, 3);
+    });
+    // Use the completed, LiDAR-corrected layers as a single immutable
+    // batch. Each camera writes only its own grid and statistics.
+    if (joint) cameraBatch(int(cameras.size()),true,[&](const cv::Range& r) {
+        for (int i=r.start;i<r.end;++i) {
+            const auto& src=layers[i];
+            if (src.inv.empty()) continue;
+            const auto inv=jointDepth(layers,i,stats[i],version>=53,&matches[i]);
+            emitGrid(i,inv,src.anchors,src.rgb,src.rays,src.eye,src.trust);
+        }
+    });
+    if (version>=53) {
+        size_t total=0;
+        for (auto n:matches) total+=n;
+        LOG_INFO_FMT("[Stereo] matches={}",total);
+    }
+    if (version>=41) {
+        size_t total=0;
+        for (auto n:corrected) total+=n;
+        LOG_INFO_FMT("[AnchorSurface] supported={}",total);
+    }
+    for (const auto& item:stats) {
+        out.depth_stats.live+=item.live;
+        out.depth_stats.temporal+=item.temporal;
+        out.depth_stats.filled+=item.filled;
+        out.depth_stats.cross_view+=item.cross_view;
+        out.depth_stats.rejected+=item.rejected;
+    }
+    if (version>=23 && std::any_of(out.grids.begin(),out.grids.end(),[](auto& g){return g.empty();})) out.pixels.clear();
     out.grids.erase(std::remove_if(out.grids.begin(),out.grids.end(),
                                    [](const auto& grid){ return grid.empty(); }),out.grids.end());
     return out;
@@ -241,7 +538,7 @@ void BackgroundMemory::update(CameraSurfaces& out,const core::EgoPosePacket& pos
         for (int y=1;y<h-1;y+=3) for (int x=1;x<w-1;x+=3) {
             const int i=y*w+x;
             const auto& v=grid[i];
-            if (!(v.camera_z>2 && v.camera_z<35)) continue;
+            if (v.kind==SurfaceVertex::Traffic || !(v.camera_z>2 && v.camera_z<35)) continue;
             auto close=[&](int j){return std::abs(grid[j].camera_z-v.camera_z)<.035f*v.camera_z;};
             if (close(i-1) && close(i+1) && close(i-w) && close(i+w) && !tracked(v))
                 previous_.push_back(v);

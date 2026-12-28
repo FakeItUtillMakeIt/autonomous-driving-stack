@@ -4,6 +4,8 @@
 #include "bin_reader.hpp"
 #include "nodes/registry/register_node.h"
 #include <chrono>
+#include <fstream>
+#include "manifest_time.h"
 #include <thread>
 #include <iostream>
 
@@ -86,7 +88,15 @@ bool BinSourceNode::readNext(std::shared_ptr<core::PointCloudPacket> packet) {
     if (!reader_->read(cloud))
         return false;
 
-    if (replay_period_.count()) {
+    if (!stamps_.empty()) {
+        const auto id=cloud.frame_id;
+        cloud.timestamp_ns=stamps_.at(id);
+        const auto now=std::chrono::steady_clock::now();
+        if (!id) next_dispatch_=now;
+        else next_dispatch_+=std::chrono::nanoseconds(stamps_[id]-stamps_[id-1]);
+        if (now>next_dispatch_+std::chrono::milliseconds(100)) next_dispatch_=now;
+        std::this_thread::sleep_until(next_dispatch_);
+    } else if (replay_period_.count()) {
         const auto now=std::chrono::steady_clock::now();
         if (now>=next_dispatch_+replay_period_) next_dispatch_=now;
         std::this_thread::sleep_until(next_dispatch_);
@@ -118,9 +128,27 @@ void BinSourceNode::setReplayRate(double hz) {
     replay_period_=std::chrono::nanoseconds(hz?int64_t(1.e9/hz):0);
 }
 
+void BinSourceNode::setReplayClock(const std::string& manifest) {
+    stamps_.clear();
+    if (manifest.empty()) return;
+    if (input_type_!="bin" || replay_period_.count())
+        throw std::invalid_argument("replay_clock requires bin input without replay_hz");
+    std::ifstream stream(manifest);
+    const auto root=nlohmann::json::parse(stream);
+    for (const auto& f:root.at("frames")) {
+        const auto t=manifestTimeNs(f.at("lidar_timestamp"));
+        if (f.at("frame_id")!=stamps_.size() || (!stamps_.empty() &&
+            (t<=stamps_.back() || t-stamps_.back()>5000000000ULL)))
+            throw std::invalid_argument("invalid replay_clock frame sequence or gap");
+        stamps_.push_back(t);
+    }
+    if (stamps_.empty()) throw std::invalid_argument("empty replay_clock");
+}
+
 void configureNode(BinSourceNode& node,const nlohmann::json& params) {
     configureNode(static_cast<ISourceNode&>(node),params);
     node.setReplayRate(params.value("replay_hz",0.));
+    node.setReplayClock(params.value("replay_clock",""));
 }
 
 // 注册节点

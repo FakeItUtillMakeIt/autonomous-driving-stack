@@ -1,15 +1,117 @@
 #include "scene.h"
+#include "native_scene.h"
 #include "3rd_party/log_mgr/log_mgr.h"
 #include "composite.h"
 #include "raster.h"
 #include <algorithm>
 #include <future>
+#include <fstream>
+#include <filesystem>
+#include <opencv2/imgcodecs.hpp>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 
 namespace lidar_core::nodes::view {
+NeuralStats blendNeuralLayer(const cv::Mat& rgba,const cv::Mat& z,const cv::Mat1f& tracks,
+                             cv::Mat& image,cv::Mat1f& depth) {
+    if (image.type()!=CV_8UC3 || image.size()!=depth.size() ||
+        (!tracks.empty() && tracks.size()!=image.size()) || rgba.size()!=image.size() || rgba.type()!=CV_8UC4 ||
+        z.size()!=image.size() || z.type()!=CV_16UC1)
+        throw std::runtime_error("invalid neural layer");
+    // Blend only low spatial frequencies where depth agrees. This retains
+    // fine camera detail while damping exposure changes between views.
+    cv::Mat low;
+    cv::GaussianBlur(image,low,{7,7},1.6);
+    NeuralStats stats;
+    for (int y=0;y<image.rows;++y) for (int x=0;x<image.cols;++x) {
+        const auto p=rgba.at<cv::Vec4b>(y,x);
+        const float d=z.at<uint16_t>(y,x)*.001f;
+        auto& old=depth(y,x);
+        if (p[3]<=205 || d<1.f || d>45.f ||
+            (!tracks.empty() && tracks(y,x)<1.e20f)) continue;
+        const float confidence=std::min(1.f,(p[3]-205)/45.f);
+        auto& bgr=image.at<cv::Vec3b>(y,x);
+        if (old>0 && old<1.e20f) {
+            const float agree=1.f-std::abs(old-d)/(.20f+.045f*d);
+            if (agree<=0) continue;
+            const auto base=low.at<cv::Vec3b>(y,x);
+            for (int c=0;c<3;++c) {
+                const int delta=std::clamp(p[c]-base[c],-40,40);
+                bgr[c]=cv::saturate_cast<uchar>(bgr[c]+.4f*confidence*agree*delta);
+            }
+            ++stats.stabilized;
+        } else {
+            const float w=.66f*confidence;
+            for (int c=0;c<3;++c) bgr[c]=cv::saturate_cast<uchar>(bgr[c]+w*(p[c]-bgr[c]));
+            if (w>.5f) old=d;
+            ++stats.filled;
+        }
+    }
+    return stats;
+}
+
 namespace {
+
+// Correct parallax on the distant road using the local ground plane. The sky
+// uses rotation only. Neither contributes finite depth to the overlay buffer.
+void distantBackground(const MeshView& m,const CameraSurfaces& s,const core::TemporalOccupancyPacket& pose,
+                       const cv::Mat1b& residual,cv::Mat& img) {
+    if (s.sky.empty() || s.sky.size()!=s.pixels.size()) return;
+    const cv::Vec3f right(m.axes),up(m.axes+3),forward(m.axes+6);
+    const float height=std::max(1.f,m.eye[2]-float(pose.ego_z)-s.plane[2]);
+    std::vector<cv::Vec3f> offsets;
+    for (const auto& camera:s.sky) offsets.push_back(cv::Vec3f(m.eye)-camera.eye);
+    cv::parallel_for_(cv::Range(0,m.height),[&](const cv::Range& rows) {
+        for (int y=rows.start;y<rows.end;++y) {
+            const auto base=forward+up*((.5f*m.height-y-.5f)/m.focal);
+            // FreeView cameras are level in roll. Restrict projection to the distant
+            // horizon and sky so the recorded car and near ground cannot leak in.
+            if (base[2]<-.16f) continue;
+            const float inverse=std::clamp(-base[2]/height,0.f,1.f/24);
+            for (int x=0;x<m.width;++x) {
+                const int t=residual(y,x);
+                if (t<4) continue;
+                const auto ray=base+right*((x+.5f-.5f*m.width)/m.focal);
+                float best=0;
+                cv::Vec3b bg(0,0,0);
+                for (size_t k=0;k<s.sky.size();++k) {
+                    const auto p=s.sky[k].rays*(ray+offsets[k]*inverse);
+                    if (!(p[2]>best)) continue;
+                    const float u=p[0]/p[2],v=p[1]/p[2];
+                    const auto& source=s.pixels[k];
+                    if (!(u>=0 && v>=0 && u<source.cols && v<source.rows)) continue;
+                    bg=source(int(v),int(u));
+                    best=p[2];
+                }
+                auto& out=img.at<cv::Vec3b>(y,x);
+                for (int c=0;c<3;++c)
+                    out[c]=cv::saturate_cast<uchar>(out[c]+(t*bg[c]+127)/255);
+            }
+        }
+    });
+}
+
+// Fixed-view offline comparison. Never feed a learned pixel into the map or planning.
+void neuralLayer(const Camera& camera,const MeshView& m,uint64_t id,uint64_t stamp,
+                 cv::Mat& image,cv::Mat1f& depth,const cv::Mat1f& tracks) {
+    namespace fs=std::filesystem;
+    const auto name=std::to_string(id);
+    const nlohmann::json lens={{"width",m.width},{"height",m.height},{"focal",m.focal},
+        {"eye",m.eye},{"axes",m.axes},{"timestamp_ns",stamp},{"frame",id}};
+    if (!camera.camera_dump.empty()) {
+        std::ofstream out(fs::path(camera.camera_dump)/(name+".json"));
+        if (!(out<<lens<<std::endl)) throw std::runtime_error("camera dump failed");
+    }
+    if (camera.neural_layers.empty()) return;
+    const fs::path dir(camera.neural_layers);
+    std::ifstream file(dir/(name+".json"));
+    if (nlohmann::json::parse(file)!=lens) throw std::runtime_error("neural camera mismatch");
+    auto rgba=cv::imread((dir/(name+".png")).string(),cv::IMREAD_UNCHANGED);
+    auto z=cv::imread((dir/(name+".tiff")).string(),cv::IMREAD_UNCHANGED);
+    const auto stats=blendNeuralLayer(rgba,z,tracks,image,depth);
+    LOG_INFO_FMT("[NeuralLayer] frame={} filled={} stabilized={}",id,stats.filled,stats.stabilized);
+}
 
 void rasterCpu(const std::vector<Projected>& pts, cv::Mat& img, cv::Mat1f& z) {
     if (z.empty()) z=cv::Mat1f(img.size(),1.e30f);
@@ -73,6 +175,14 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
         if (!camera.taa) { history->source=int(pose.pose_source); history->id=pose.frame_id; }
     }
     auto view = camera.world(pose);
+    if (camera.virtual_view && perception) {
+        cv::Mat img(view.height,view.width,CV_8UC3,cv::Scalar(37,28,22));
+        cv::Mat1f depth=virtualGround(*perception,meshView(view),img);
+        composite(view,pose,nullptr,camera.ego_vehicle,{},img,depth,perception.get(),Layers::All,
+                  {},navigation.get(),simulation_time,nullptr,camera.vehicle.get(),{},&view,false,false,nullptr);
+        paintLegend(*perception,Layers::All,img);
+        return img;
+    }
     if (points) {
         view.width*=camera.supersample;
         view.height*=camera.supersample;
@@ -82,12 +192,15 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
             view.height=camera.environment_height;
         }
         cv::Mat img(view.height,view.width,CV_8UC3);
-        cv::Mat1f depth;
+        cv::Mat1f depth,tracks;
         cv::Mat1b from_map;
-        if (surfaces || camera.ego_vehicle) depth.create(img.size());
+        if (surfaces || camera.ego_vehicle || camera.native_scene) depth.create(img.size());
         auto mesh=meshView(view);
         const bool textured=surfaces && !surfaces->grids.empty();
         const bool resident=gpu && textured && history && surfaces->version>=58 && surfaces->reality;
+        const bool direct=camera.native_scene && camera.background!=Camera::Background::Online;
+        if (camera.native_scene && (!gpu || (!direct && !resident)))
+            throw std::runtime_error("Native scene requires CUDA and a resident renderer for the online backdrop");
         std::future<VehicleLayer> body;
         if (resident && camera.ego_vehicle && camera.vehicle) {
             const float height=simulation_time<0 ? -surfaces->plane[2] : 1.84f;
@@ -95,7 +208,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 return prepareVehicle(output,pose,height,*camera.vehicle,motion,surfaces->ego_light);
             });
         }
-        if (gpu && (!points->empty() || textured)) {
+        if (!direct && gpu && (!points->empty() || textured)) {
             RasterTimings stats;
             TextureInput texture{};
             std::vector<const void*> grids;
@@ -131,7 +244,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 batch.temporal=camera.taa;
                 batch.sample_us=std::chrono::duration_cast<std::chrono::microseconds>(
                     sample_time.time_since_epoch()).count();
-                renderResident(view,*surfaces,batch,img,depth,*history);
+                tracks=renderResident(view,*surfaces,batch,img,depth,*history);
             } else if (!rasterCuda(points->data(),points->size(),mesh,textured?&texture:nullptr,
                             upload_id,img.data,depth.ptr<float>(),from_map.data))
                 throw std::runtime_error("CUDA rasterization failed, try view3d_device=cpu");
@@ -139,7 +252,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 LOG_INFO_FMT("[RenderCost] frame={} tiled={} overflow={} gaussian_ms={:.3f} texture_ms={:.3f} download_ms={:.3f}",
                              pose.frame_id,stats.tiled,stats.overflow_tiles,stats.gaussian_ms,
                              stats.texture_ms,stats.download_ms);
-        } else {
+        } else if (!direct) {
             img.setTo(cv::Scalar(16,12,12));
             if (!depth.empty()) depth.setTo(1.e30f);
             std::vector<Projected> pts;
@@ -149,12 +262,27 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 if (projectSplat(p,mesh,textured,footprint)) pts.push_back(footprint);
             if (!pts.empty()) rasterCpu(pts,img,depth);
         }
+        if (camera.native_scene) {
+            const auto begin=std::chrono::steady_clock::now();
+            cv::Mat1b residual;
+            if (camera.background==Camera::Background::Distant && surfaces)
+                residual.create(img.size());
+            camera.native_scene->render(mesh,pose.frame_id,pose.timestamp_ns,img.data,
+                                        depth.ptr<float>(),!direct,residual.data);
+            if (!residual.empty()) distantBackground(mesh,*surfaces,pose,residual,img);
+            const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin);
+            LOG_INFO_FMT("[NativeScene] frame={} render_ms={:.3f}",pose.frame_id,ms.count());
+        }
+        if (!camera.camera_dump.empty() || !camera.neural_layers.empty()) {
+            if (!resident && !direct) throw std::runtime_error("neural replay requires resident CUDA rendering");
+            neuralLayer(camera,mesh,pose.frame_id,pose.timestamp_ns,img,depth,tracks);
+        }
         const auto layer=body.valid() ? body.get() : VehicleLayer{};
         if (surfaces || camera.ego_vehicle || perception || navigation)
             composite(view,pose,surfaces.get(),camera.ego_vehicle,from_map,img,depth,
                       perception.get(),camera.layers,texture_tiles,navigation.get(),simulation_time,
                       camera.taa ? history : nullptr,camera.vehicle.get(),
-                      history ? history->wheels : VehicleMotion{}, &output, gpu,resident,
+                      history ? history->wheels : VehicleMotion{}, &output, gpu,resident || direct,
                       layer.z.empty() ? nullptr : &layer);
         else cv::putText(img,"Gaussian frame "+std::to_string(pose.frame_id),{8,18},
                     cv::FONT_HERSHEY_SIMPLEX,.5,{230,230,235},1,cv::LINE_AA);

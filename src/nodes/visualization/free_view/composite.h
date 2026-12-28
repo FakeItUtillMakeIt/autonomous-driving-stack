@@ -22,7 +22,7 @@ float textureScore(const core::TextureKeyframe& frame, const cv::Vec3f& eye);
 
 MeshView meshView(const Render3DConfig& view);
 
-void renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBatch& batch,
+cv::Mat1f renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBatch& batch,
                     cv::Mat& img,cv::Mat1f& depth,TemporalResolve& history);
 
 void composite(const Render3DConfig& view, const core::TemporalOccupancyPacket& pose,

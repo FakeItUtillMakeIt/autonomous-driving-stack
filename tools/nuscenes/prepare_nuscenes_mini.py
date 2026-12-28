@@ -135,6 +135,7 @@ def process_scene(
     calibrated_sensors,
     ego_poses,
     camera_only=False,
+    synchronized=None,
 ):
     samples_by_token = {s["token"]: s for s in samples}
     cs_by_token = {cs["token"]: cs for cs in calibrated_sensors}
@@ -143,6 +144,10 @@ def process_scene(
     scene_name = scene["name"]
     sample_tokens = sample_chain(samples_by_token, scene)
     scene_out = out_root / scene_name
+    if synchronized is not None:
+        if scene_out.exists():
+            raise FileExistsError(scene_out)
+        sample_tokens = range(len(synchronized))
     if scene_out.exists():
         shutil.rmtree(scene_out)
     if not camera_only:
@@ -156,8 +161,12 @@ def process_scene(
     total_points = 0
 
     for frame_idx, sample_token in enumerate(sample_tokens):
-        sample = samples_by_token[sample_token]
-        data = sample_datas_by_sample.get(sample_token, {})
+        if synchronized is None:
+            sample = samples_by_token[sample_token]
+            data = sample_datas_by_sample.get(sample_token, {})
+        else:
+            data = synchronized[frame_idx]
+            sample = data[LIDAR_SENSOR]
         # FlashOCC uses the left front exposure as its reference time.
         key_sd = data.get("CAM_FRONT_LEFT")
         key_from_global = None

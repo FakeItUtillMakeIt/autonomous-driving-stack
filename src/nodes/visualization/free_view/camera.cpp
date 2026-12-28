@@ -1,4 +1,5 @@
 #include "camera.h"
+#include "native_scene.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -14,6 +15,23 @@ float setting(const nlohmann::json& j, const char* key, float fallback, float lo
 }
 
 Camera::Camera(const nlohmann::json& j) {
+    camera_dump=j.value("view3d_camera_dump","");
+    neural_layers=j.value("view3d_neural_layers","");
+    const auto scene=j.value("view3d_gaussian_scene",std::string{});
+    const auto bg=j.value("view3d_gaussian_background","distant");
+    if (bg=="online") background=Background::Online;
+    else if (bg=="black") background=Background::Black;
+    else if (bg!="distant") throw std::invalid_argument("unknown Gaussian background");
+    if (!scene.empty() && (!neural_layers.empty() || j.value("view3d_device","auto")=="cpu" ||
+                           j.value("view3d_renderer","raycast")!="gaussian"))
+        throw std::invalid_argument("native scene requires CUDA Gaussian rendering without precomputed layers");
+    virtual_view=j.value("view3d_virtual",false);
+    if (virtual_view && (!camera_dump.empty() || !neural_layers.empty()))
+        throw std::invalid_argument("virtual mode cannot export or composite neural layers");
+    if ((!camera_dump.empty() || !neural_layers.empty()) &&
+        (j.value("view3d_render_hz",0.)!=0 || j.value("view3d_interactive",false) ||
+         j.value("view3d_environment_height",0)!=0 || j.value("view3d_supersample",1)!=1))
+        throw std::invalid_argument("neural comparison requires matched native replay");
     if (j.value("view3d_perception",false)) layers=Layers::All;
     if (j.value("view3d_path_only",false)) layers=Layers::Path;
     vehicle=VehicleAsset::load(j.value("view3d_vehicle_asset",std::string{}));
@@ -51,6 +69,7 @@ Camera::Camera(const nlohmann::json& j) {
         throw std::invalid_argument("unknown view3d_mode");
     follow = j.value("view3d_follow_ego", mode!="world");
     rotating = j.value("view3d_auto_rotate", mode=="orbit");
+    if (!scene.empty()) native_scene=loadNativeScene(scene);
 }
 
 void Camera::rotate(float dx, float dy) {
@@ -74,6 +93,7 @@ void Camera::advance(double seconds) {
 void Camera::key(int k) {
     const float d = distance * .06f;
     switch (k) {
+        case 'v': virtual_view=!virtual_view; break;
         case 'p': layers=layers==Layers::All ? Layers::Path :
                          layers==Layers::Path ? Layers::Off : Layers::All; break;
         case 'w': move(d,0,0); break;

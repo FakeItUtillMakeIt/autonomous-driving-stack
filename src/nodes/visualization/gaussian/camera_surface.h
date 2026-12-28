@@ -47,13 +47,18 @@ struct TextureFrame {
 };
 struct CameraSurfaces {
     bool tiled=false;
+    bool temporal_covariance=false;
     struct DepthStats {
         size_t live=0,temporal=0,filled=0,cross_view=0,rejected=0;
     };
     DepthStats depth_stats;
     int version=10;
     float ego_light=1;
-    struct SkyView { cv::Matx33f rays; cv::Mat1b mask; };
+    struct SkyView {
+        cv::Matx33f rays;
+        cv::Mat1b mask;
+        cv::Vec3f eye{};  // World-space camera centre at exposure time.
+    };
     std::vector<SkyView> sky;
     std::array<size_t,11> segment(const core::OccupancyPacket& grid, const core::Transform4f& pose,
                                    const std::vector<core::CameraColorObservation>& cams);

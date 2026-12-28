@@ -8,6 +8,8 @@
 
 namespace lidar_core::nodes::view {
 
+class NativeScene;
+
 struct Camera {
     Render3DConfig lens;
     std::shared_ptr<const VehicleAsset> vehicle;
@@ -17,6 +19,11 @@ struct Camera {
     int supersample = 1, environment_height=0;
     Layers layers=Layers::Off;
     bool ego_vehicle = false, show_inset = true, taa = false;
+    std::string camera_dump, neural_layers;
+    std::shared_ptr<NativeScene> native_scene;
+    enum class Background { Online, Distant, Black };
+    Background background=Background::Distant;
+    bool virtual_view=false;
     bool follow = true, rotating = false;
 
     explicit Camera(const nlohmann::json& params);

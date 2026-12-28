@@ -121,6 +121,7 @@ public:
         road_history_=p.value("road_history_frames",options_.history);
         if (road_history_<1) throw std::invalid_argument("invalid road_history_frames");
         reality_=p.value("reality_view",false);
+        covariance_=p.value("temporal_covariance",false);
         tiled_=p.value("tiled_raster",true);
         gpu_decoder_=p.value("gpu_decoder",true);
         version_=p.value("reality_version",10);
@@ -492,6 +493,7 @@ private:
             const auto mesh_start=Clock::now();
             auto surfaces=std::make_shared<CameraSurfaces>(buildSurfaces(
                 cameras,frame.cloud->points,pose.transform,depth,sensor_height_,reality_,version_,prior,boxes));
+            surfaces->temporal_covariance=covariance_;
             surfaces->tiled=version_>=35 && tiled_;
             if (version_>=58) LOG_INFO_FMT("[ObservedDepth] frame={} cuda_grids={}",id,observedCudaCount());
             if (version_>=32) {
@@ -618,6 +620,7 @@ private:
     MapOptions options_;
     GaussianMap map_;
     RoadMemory road_;
+    bool covariance_=false;
     bool gpu_decoder_=true,tiled_=false,early_=false;
     int version_=10;
     int road_history_;

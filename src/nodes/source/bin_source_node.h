@@ -4,6 +4,7 @@
 #include "lidar_core/interfaces/i_source_node.h"
 #include "reader.hpp"
 #include <memory>
+#include <vector>
 
 namespace lidar_core {
 namespace nodes {
@@ -14,6 +15,7 @@ public:
     ~BinSourceNode() override;
 
     // ISourceNode 接口
+    void setReplayClock(const std::string& manifest);
     void setReplayRate(double hz);
     void setInputPath(const std::string& path) override;
     void setInputType(const std::string& type) override;
@@ -32,6 +34,7 @@ public:
 private:
     std::chrono::steady_clock::duration replay_period_{};
     std::chrono::steady_clock::time_point next_dispatch_{};
+    std::vector<uint64_t> stamps_;
     std::string input_path_;
     std::string input_type_;
     std::shared_ptr<pipeline::PointCloudReader> reader_;

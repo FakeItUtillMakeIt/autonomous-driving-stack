@@ -10,6 +10,12 @@
 
 画面截自 nuScenes `scene-0103` 回放的第 1.60 秒。红色占用区域由 FlashOCC 在线推理生成，蓝色路径由 A* 在线计算，紫色目标轨迹来自 nuScenes 标注回放。视频为 960 × 540、30 FPS，时长约 4 秒。
 
+[RealityView V7 实验与复现](docs/visualization/neural_scene.md)提供连续六相机与激光回放、离线 3DGS 拟合、同机位画质对照及实景和虚拟视图切换。V6 基准保存在 Git 标签 `reality-v6-baseline`。
+
+[V7.1 高画质离线重建与对照](docs/visualization/quality_v71.md)使用原始多频率观测，单独拟合运动实例，支持高斯场景及指定帧快照导出。默认采用 800×450 混合训练，添加 `--full-resolution` 可使用完整的 1600×900 相机原图训练。
+
+[V7.2 原生高斯场景渲染](docs/visualization/native_v72.md)复用混合训练模型，在 FreeView 中直接加载 RVGS 场景，支持自由视角、绕车回放和独立渲染。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

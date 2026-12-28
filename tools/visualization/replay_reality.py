@@ -1,11 +1,11 @@
 """Run an isolated six-camera replay. Each invocation gets a fresh map and output directory."""
 import argparse
 import json
-from pathlib import Path
 import re
 import statistics
 import subprocess
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,7 +31,28 @@ def main():
     parser.add_argument("--cpu-decoder", action="store_true", help="Use reference CPU neural predictions")
     parser.add_argument("--export-depth-stride", type=int, metavar="N",
                         help="Save final six camera Z grids every N frames for independent scoring")
+    parser.add_argument("--capture-clock", action="store_true", help="Dispatch at LiDAR acquisition intervals")
+    parser.add_argument("--dump-cameras", action="store_true")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--layers", type=Path, help="Matched neural scene layers")
+    source.add_argument("--gaussian-scene", type=Path, help="Native V7.2 RVGS scene for this recording")
+    parser.add_argument("--gaussian-background", choices=("distant", "black", "online"),
+                        help="Fill unobserved regions with distant camera rays (default), black or online RGB")
+    parser.add_argument("--azimuth", type=float)
+    parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
+    parser.add_argument("--temporal-covariance", action="store_true")
+    parser.add_argument("--interactive", action="store_true", help="Open the native viewer, V toggles virtual view")
+    parser.add_argument("--virtual", action="store_true")
     args = parser.parse_args()
+    if args.gaussian_background and not args.gaussian_scene:
+        parser.error("--gaussian-background requires --gaussian-scene")
+    if args.gaussian_scene and (args.version < 58 or args.capture or args.capture_scene or args.capture_images
+                                or args.virtual or not args.gaussian_scene.is_file()):
+        parser.error("Expected an existing RVGS scene with V5.8+ reality replay")
+    if (args.dump_cameras or args.layers) and (args.interactive or args.virtual or args.capture or
+            args.capture_scene or args.capture_images or not args.matched or args.version < 58):
+        parser.error("Neural layers require matched V5.8+")
+
     if args.export_depth_stride is not None and args.export_depth_stride<1:
         parser.error("--export-depth-stride must be positive")
     if sum((args.capture,args.capture_scene,args.capture_images))>1:
@@ -68,6 +89,8 @@ def main():
             elif isinstance(val,str) and val.startswith(("../model/","../assets/")):
                 p[key]=str(ROOT/val[3:])
     by_id["source"].update(input_path=str(scene/"pointcloud"),replay_hz=10 if version>=15 else 0)
+    if args.capture_clock:
+        by_id["source"].update(replay_hz=0, replay_clock=str(manifest))
     by_id["pose_estimator"]["pose_file"]=str(scene/"poses.csv")
     by_id["rolling"].update(map_frame=scene.name+"/lidar-0",global_map_path=str(dest/"map.sqlite3"))
     m,v=by_id["map"],by_id["map_vis"]
@@ -123,6 +146,25 @@ def main():
         v.update(view3d_delay_ms=103)
     if args.matched:
         v.update(view3d_render_hz=0,video_fps=10)
+    if args.interactive:
+        v["view3d_interactive"]=True
+    if args.temporal_covariance:
+        m["temporal_covariance"]=True
+    if args.dump_cameras:
+        (dest/"cameras").mkdir()
+        v["view3d_camera_dump"]=str(dest/"cameras")
+    if args.layers:
+        v["view3d_neural_layers"]=str(args.layers.resolve())
+    if args.gaussian_scene:
+        v.update(view3d_gaussian_scene=str(args.gaussian_scene.resolve()),
+                 view3d_gaussian_background=args.gaussian_background or "distant", view3d_device="cuda",
+                 view3d_environment_height=0)
+    if args.azimuth is not None:
+        v["view3d_azimuth"]=args.azimuth
+    if args.orbit_dps is not None:
+        v.update(view3d_auto_rotate=True, view3d_orbit_dps=args.orbit_dps)
+    if args.virtual:
+        v.update(view3d_virtual=True, view3d_perception=True)
     (dest/"run.json").write_text(json.dumps(config,indent=2)+"\n")
     with (dest/"run.log").open("w") as log:
         subprocess.run([ROOT/"build/lidar_app","--config","run.json"],cwd=dest,

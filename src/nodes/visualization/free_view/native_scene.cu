@@ -1,0 +1,273 @@
+#include "native_scene.h"
+#include <cuda_runtime.h>
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
+
+namespace lidar_core::nodes::view {
+namespace {
+constexpr int tile=16;
+struct Geometry { float x,y,z,xx,xy,xz,yy,yz,zz,opacity; };
+struct Pose { float x,y,z,c,s; };
+struct Footprint { float u,v,z,xx,xy,yy,opacity; float3 rgb; };
+struct Bounds { int left,top,right,bottom; };
+static_assert(sizeof(Geometry)==40 && sizeof(Pose)==20 && sizeof(float3)==12);
+
+__device__ float bilinear(const Geometry& g,float3 a,float3 b) {
+    return a.x*(g.xx*b.x+g.xy*b.y+g.xz*b.z)+a.y*(g.xy*b.x+g.yy*b.y+g.yz*b.z)
+        +a.z*(g.xz*b.x+g.yz*b.y+g.zz*b.z);
+}
+
+__device__ float3 color(const float3* sh,int n,float x,float y,float z) {
+    const float inv=rsqrtf(x*x+y*y+z*z);
+    x*=inv; y*=inv; z*=inv;
+    const float basis[]={
+        .28209479f,-.48860251f*y,.48860251f*z,-.48860251f*x,
+        1.09254843f*x*y,-1.09254843f*y*z,.31539157f*(3*z*z-1),
+        -1.09254843f*x*z,.54627422f*(x*x-y*y),
+        -.59004359f*y*(3*x*x-y*y),2.89061144f*x*y*z,-.45704580f*y*(5*z*z-1),
+        .37317633f*z*(5*z*z-3),-.45704580f*x*(5*z*z-1),
+        1.44530572f*z*(x*x-y*y),-.59004359f*x*(x*x-3*y*y)};
+    float3 rgb={.5f,.5f,.5f};
+    #pragma unroll
+    for(int i=0;i<16;++i) if(i<n) {
+        rgb.x+=sh[i].x*basis[i]; rgb.y+=sh[i].y*basis[i]; rgb.z+=sh[i].z*basis[i];
+    }
+    return {fmaxf(rgb.x,0.f),fmaxf(rgb.y,0.f),fmaxf(rgb.z,0.f)};
+}
+
+// Pull the two rows of the pinhole Jacobian into the instance's local frame.
+__device__ float3 jacobian(const float* axis,const float* forward,float ratio,float scale,Pose p) {
+    const float a=(axis[0]-ratio*forward[0])*scale,b=(axis[1]-ratio*forward[1])*scale;
+    return {p.c*a+p.s*b,p.c*b-p.s*a,(axis[2]-ratio*forward[2])*scale};
+}
+
+__global__ void project(MeshView m,int count,const Geometry* geometry,const unsigned* ids,
+                        const Pose* poses,const float3* sh,int coeffs,Footprint* screen,
+                        Bounds* bins,uint64_t* counts) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    counts[i]=0;
+    const Pose p=poses[ids[i]];
+    if(p.c==0 && p.s==0) return;
+    const Geometry g=geometry[i];
+    const float x=p.x+p.c*g.x-p.s*g.y-m.eye[0], y=p.y+p.s*g.x+p.c*g.y-m.eye[1], z=p.z+g.z-m.eye[2];
+    const auto* a=m.axes;
+    const float d=x*a[6]+y*a[7]+z*a[8];
+    if(!(d>.4f && d<fminf(65.f,m.far_plane)) || g.opacity<1.f/255) return;
+    const float sx=(x*a[0]+y*a[1]+z*a[2])/d, sy=(x*a[3]+y*a[4]+z*a[5])/d;
+    const float u=m.width*.5f+m.focal*sx,v=m.height*.5f-m.focal*sy;
+    const float lx=.65f*m.width/m.focal,ly=.65f*m.height/m.focal;
+    const auto du=jacobian(a,a+6,fminf(lx,fmaxf(-lx,sx)),m.focal/d,p);
+    const auto dv=jacobian(a+3,a+6,fminf(ly,fmaxf(-ly,sy)),-m.focal/d,p);
+    const float xx=bilinear(g,du,du)+.3f,xy=bilinear(g,du,dv),yy=bilinear(g,dv,dv)+.3f;
+    const float det=xx*yy-xy*xy;
+    if(!(det>0) || !isfinite(det)) return;
+    const float extent=fminf(3.33f,sqrtf(2*logf(255*g.opacity)));
+    const float rx=ceilf(extent*sqrtf(xx)),ry=ceilf(extent*sqrtf(yy));
+    if(!(u+rx>0 && v+ry>0 && u-rx<m.width && v-ry<m.height)) return;
+    const Bounds b={int(fmaxf(0,u-rx)/tile),int(fmaxf(0,v-ry)/tile),
+                    int(ceilf(fminf(m.width,u+rx)/tile)),int(ceilf(fminf(m.height,v+ry)/tile))};
+    bins[i]=b;
+    counts[i]=(b.right-b.left)*(b.bottom-b.top);
+    screen[i]={u,v,d,yy/det,-xy/det,xx/det,g.opacity,color(sh+i*coeffs,coeffs,x,y,z)};
+}
+
+// Sorting the combined tile/depth key puts each tile in front-to-back order.
+__global__ void emit(int count,int cols,const Footprint* screen,const Bounds* bins,
+                     const uint64_t* ends,uint64_t* keys,unsigned* indices) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    unsigned pos=i ? ends[i-1] : 0;
+    if(pos==ends[i]) return;
+    const auto b=bins[i];
+    for(int y=b.top;y<b.bottom;++y) for(int x=b.left;x<b.right;++x) {
+        keys[pos]=(uint64_t(y*cols+x)<<32)|__float_as_uint(screen[i].z);
+        indices[pos++]=i;
+    }
+}
+
+__global__ void ranges(int n,const uint64_t* keys,int2* spans) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    const unsigned t=keys[i]>>32;
+    if(!i || (keys[i-1]>>32)!=t) spans[t].x=i;
+    if(i+1==n || (keys[i+1]>>32)!=t) spans[t].y=i+1;
+}
+
+__device__ unsigned char channel(float sum,float transmission,unsigned char bg) {
+    return (unsigned char)fminf(255.f,255.f*sum+transmission*bg+.5f);
+}
+
+__global__ void draw(int width,int height,const int2* spans,const unsigned* indices,
+                     const Footprint* screen,uchar3* pixels,float* depth,bool backdrop,unsigned char* transmittance) {
+    constexpr int batch=tile*tile;
+    __shared__ Footprint cache[batch];
+    const int x=blockIdx.x*tile+threadIdx.x,y=blockIdx.y*tile+threadIdx.y;
+    const int lane=threadIdx.y*tile+threadIdx.x;
+    const auto span=spans[blockIdx.y*gridDim.x+blockIdx.x];
+    float t=1,r=0,g=0,b=0,z=0;
+    bool done=x>=width || y>=height;
+    for(int base=span.x;base<span.y;base+=batch) {
+        if(__syncthreads_count(done)==batch) break;
+        if(base+lane<span.y) cache[lane]=screen[indices[base+lane]];
+        __syncthreads();
+        if(done) continue;
+        for(int k=0;k<min(batch,span.y-base);++k) {
+            const auto& q=cache[k];
+            const float dx=x+.5f-q.u,dy=y+.5f-q.v;
+            const float power=.5f*(q.xx*dx*dx+q.yy*dy*dy)+q.xy*dx*dy;
+            if(power<0 || power>5.55f) continue;
+            const float alpha=fminf(.999f,q.opacity*__expf(-power));
+            if(alpha<1.f/255) continue;
+            const float w=t*alpha;
+            if(t-w<1.e-4f) { done=true; break; }
+            r+=w*q.rgb.x; g+=w*q.rgb.y; b+=w*q.rgb.z; z+=w*q.z;
+            t-=w;
+        }
+    }
+    if(x>=width || y>=height) return;
+    const int i=y*width+x;
+    const uchar3 bg=backdrop ? pixels[i] : make_uchar3(0,0,0);
+    pixels[i]={channel(b,t,bg.x),channel(g,t,bg.y),channel(r,t,bg.z)};
+    if(transmittance) transmittance[i]=static_cast<unsigned char>(255*t+.5f);
+    if(t<.3f) depth[i]=z/(1-t);
+    else if(!backdrop) depth[i]=1.e30f;
+}
+
+void check(cudaError_t result) {
+    if(result!=cudaSuccess) throw std::runtime_error(std::string("Native scene CUDA: ")+cudaGetErrorString(result));
+}
+
+template<class T> struct Buffer {
+    T* ptr=nullptr;
+    size_t capacity=0;
+    Buffer()=default;
+    Buffer(const Buffer&)=delete;
+    Buffer& operator=(const Buffer&)=delete;
+    ~Buffer() { if(ptr) cudaFree(ptr); }
+    void reserve(size_t n) {
+        if(n<=capacity) return;
+        if(ptr) check(cudaFree(ptr));
+        ptr=nullptr; capacity=0;
+        check(cudaMalloc(&ptr,n*sizeof(T)));
+        capacity=n;
+    }
+    void read(std::ifstream& file,size_t n) {
+        std::vector<T> data(n);
+        file.read(reinterpret_cast<char*>(data.data()),n*sizeof(T));
+        reserve(n);
+        check(cudaMemcpy(ptr,data.data(),n*sizeof(T),cudaMemcpyHostToDevice));
+    }
+};
+
+class Renderer final : public NativeScene {
+    std::vector<uint64_t> times;
+    unsigned count,tracks,coeffs;
+    Buffer<unsigned> ids,indices[2];
+    Buffer<Geometry> geometry;
+    Buffer<Pose> poses;
+    Buffer<float3> sh;
+    Buffer<Footprint> screen;
+    Buffer<Bounds> bins;
+    Buffer<uint64_t> ends,keys[2];
+    Buffer<int2> spans;
+    Buffer<uchar3> pixels;
+    Buffer<unsigned char> residual;
+    Buffer<float> depth;
+    Buffer<unsigned char> scratch;
+    cudaStream_t stream=nullptr;
+    std::mutex lock;
+public:
+    explicit Renderer(const std::string& path) {
+        std::ifstream file(path,std::ios::binary|std::ios::ate);
+        file.exceptions(std::ios::badbit|std::ios::failbit);
+        const uint64_t size=file.tellg();
+        file.seekg(0);
+        char magic[8];
+        unsigned dims[4];
+        file.read(magic,8);
+        file.read(reinterpret_cast<char*>(dims),sizeof(dims));
+        count=dims[0]; tracks=dims[2]; coeffs=dims[3];
+        const uint64_t frames=dims[1];
+        if(memcmp(magic,"RVGS0001",8) || !count || count>10000000 || !frames || frames>1000000 ||
+           !tracks || frames*tracks>20000000 || (coeffs!=4 && coeffs!=9 && coeffs!=16) ||
+           size!=24+frames*(8+tracks*sizeof(Pose))+count*(4+sizeof(Geometry)+coeffs*sizeof(float3)))
+            throw std::runtime_error("Invalid RVGS header or file size");
+        times.resize(frames);
+        file.read(reinterpret_cast<char*>(times.data()),frames*8);
+        std::vector<unsigned> labels(count);
+        file.read(reinterpret_cast<char*>(labels.data()),count*4);
+        if(*std::max_element(labels.begin(),labels.end())>=tracks ||
+           std::adjacent_find(times.begin(),times.end(),std::greater_equal<uint64_t>())!=times.end())
+            throw std::runtime_error("Invalid RVGS instance or time index");
+        ids.reserve(count);
+        check(cudaMemcpy(ids.ptr,labels.data(),count*4,cudaMemcpyHostToDevice));
+        poses.read(file,frames*tracks);
+        geometry.read(file,count);
+        sh.read(file,count*coeffs);
+        screen.reserve(count); bins.reserve(count); ends.reserve(count);
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    }
+    ~Renderer() override { cudaStreamDestroy(stream); }
+
+    void render(const MeshView& m,uint64_t frame,uint64_t stamp,unsigned char* bgr,
+                float* z,bool backdrop,unsigned char* transmittance) override {
+        if(frame>=times.size() || times[frame]!=stamp)
+            throw std::runtime_error("Native scene frame/timestamp mismatch");
+        if(m.width<1 || m.height<1 || m.width>4096 || m.height>4096 || !(m.focal>0) || !bgr || !z)
+            throw std::runtime_error("Invalid native scene target");
+        std::lock_guard<std::mutex> guard(lock);
+        const dim3 grid((m.width+tile-1)/tile,(m.height+tile-1)/tile);
+        const size_t n=m.width*m.height,tiles=grid.x*grid.y;
+        pixels.reserve(n); depth.reserve(n); spans.reserve(tiles);
+        if(transmittance) residual.reserve(n);
+        const int blocks=(count+255)/256;
+        project<<<blocks,256,0,stream>>>(m,count,geometry.ptr,ids.ptr,poses.ptr+frame*tracks,
+            sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr);
+        size_t bytes=0;
+        check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ends.ptr,ends.ptr,int(count),stream));
+        scratch.reserve(bytes);
+        check(cub::DeviceScan::InclusiveSum(scratch.ptr,bytes,ends.ptr,ends.ptr,int(count),stream));
+        uint64_t entries=0;
+        check(cudaMemcpyAsync(&entries,ends.ptr+count-1,sizeof(entries),cudaMemcpyDeviceToHost,stream));
+        check(cudaStreamSynchronize(stream));
+        if(entries>32000000) throw std::runtime_error("Native scene tile workspace exceeded");
+        check(cudaMemsetAsync(spans.ptr,0,tiles*sizeof(int2),stream));
+        if(entries) {
+            for(auto& buffer:keys) buffer.reserve(entries+entries/8);
+            for(auto& buffer:indices) buffer.reserve(entries+entries/8);
+            emit<<<blocks,256,0,stream>>>(count,grid.x,screen.ptr,bins.ptr,ends.ptr,keys[0].ptr,indices[0].ptr);
+            auto sort=[&](void* temp) {
+                check(cub::DeviceRadixSort::SortPairs(temp,bytes,keys[0].ptr,keys[1].ptr,
+                    indices[0].ptr,indices[1].ptr,int(entries),0,48,stream));
+            };
+            sort(nullptr);
+            scratch.reserve(bytes);
+            sort(scratch.ptr);
+            ranges<<<(entries+255)/256,256,0,stream>>>(entries,keys[1].ptr,spans.ptr);
+        }
+        if(backdrop) {
+            check(cudaMemcpyAsync(pixels.ptr,bgr,3*n,cudaMemcpyHostToDevice,stream));
+            check(cudaMemcpyAsync(depth.ptr,z,4*n,cudaMemcpyHostToDevice,stream));
+        }
+        draw<<<grid,dim3(tile,tile),0,stream>>>(m.width,m.height,spans.ptr,indices[1].ptr,screen.ptr,
+                                               pixels.ptr,depth.ptr,backdrop,transmittance ? residual.ptr : nullptr);
+        check(cudaGetLastError());
+        if(transmittance) check(cudaMemcpyAsync(transmittance,residual.ptr,n,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(bgr,pixels.ptr,3*n,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(z,depth.ptr,4*n,cudaMemcpyDeviceToHost,stream));
+        check(cudaStreamSynchronize(stream));
+    }
+};
+} // namespace
+
+std::shared_ptr<NativeScene> loadNativeScene(const std::string& path) {
+    return std::make_shared<Renderer>(path);
+}
+} // namespace lidar_core::nodes::view

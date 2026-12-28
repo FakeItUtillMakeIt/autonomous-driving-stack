@@ -59,6 +59,7 @@ private:
     uint64_t previous_=0;
 };
 
+cv::Mat1f virtualGround(const Perception& data,const MeshView& camera,cv::Mat& image);
 void paintPerception(const Perception& data,Layers layers,const MeshView& camera,
                      const cv::Mat1f& depth,cv::Mat& image);
 void paintLegend(const Perception& data,Layers layers,cv::Mat& image);

@@ -1036,7 +1036,7 @@ VehicleLayer prepareVehicle(const Render3DConfig& view,const core::TemporalOccup
     return layer;
 }
 
-void renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBatch& batch,
+cv::Mat1f renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBatch& batch,
                     cv::Mat& img,cv::Mat1f& depth,TemporalResolve& history) {
     const Lens lens(view);
     cv::Mat1i owner;
@@ -1078,6 +1078,7 @@ void renderResident(const Render3DConfig& view,const CameraSurfaces& s,DisplayBa
         drawInstances(s,batch.camera,owner,depth,img);
     }
     if (s.version>=59) sceneLight(s,batch.camera,depth,img);
+    return limit;
 }
 
 void composite(const Render3DConfig& view,const core::TemporalOccupancyPacket& pose,

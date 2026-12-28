@@ -9,6 +9,10 @@ namespace lidar_core::nodes::view {
 
 std::shared_ptr<const Points> surfacePoints(const core::TemporalOccupancySnapshot& s);
 
+struct NeuralStats { int filled=0, stabilized=0; };
+NeuralStats blendNeuralLayer(const cv::Mat& rgba,const cv::Mat& z,const cv::Mat1f& tracks,
+                             cv::Mat& image,cv::Mat1f& depth);
+
 struct TemporalResolve;
 struct Scene {
     core::TemporalOccupancyPacket pose;

@@ -4,12 +4,74 @@
 #include "raster.h"
 #include <algorithm>
 #include <future>
+#include <fstream>
+#include <filesystem>
+#include <opencv2/imgcodecs.hpp>
 #include <cmath>
 #include <opencv2/imgproc.hpp>
 #include <stdexcept>
 
 namespace lidar_core::nodes::view {
+NeuralStats blendNeuralLayer(const cv::Mat& rgba,const cv::Mat& z,const cv::Mat1f& tracks,
+                             cv::Mat& image,cv::Mat1f& depth) {
+    if (image.type()!=CV_8UC3 || image.size()!=depth.size() ||
+        (!tracks.empty() && tracks.size()!=image.size()) || rgba.size()!=image.size() || rgba.type()!=CV_8UC4 ||
+        z.size()!=image.size() || z.type()!=CV_16UC1)
+        throw std::runtime_error("invalid neural layer");
+    // Blend only low spatial frequencies where depth agrees. This retains
+    // fine camera detail while damping exposure changes between views.
+    cv::Mat low;
+    cv::GaussianBlur(image,low,{7,7},1.6);
+    NeuralStats stats;
+    for (int y=0;y<image.rows;++y) for (int x=0;x<image.cols;++x) {
+        const auto p=rgba.at<cv::Vec4b>(y,x);
+        const float d=z.at<uint16_t>(y,x)*.001f;
+        auto& old=depth(y,x);
+        if (p[3]<=205 || d<1.f || d>45.f ||
+            (!tracks.empty() && tracks(y,x)<1.e20f)) continue;
+        const float confidence=std::min(1.f,(p[3]-205)/45.f);
+        auto& bgr=image.at<cv::Vec3b>(y,x);
+        if (old>0 && old<1.e20f) {
+            const float agree=1.f-std::abs(old-d)/(.20f+.045f*d);
+            if (agree<=0) continue;
+            const auto base=low.at<cv::Vec3b>(y,x);
+            for (int c=0;c<3;++c) {
+                const int delta=std::clamp(p[c]-base[c],-40,40);
+                bgr[c]=cv::saturate_cast<uchar>(bgr[c]+.4f*confidence*agree*delta);
+            }
+            ++stats.stabilized;
+        } else {
+            const float w=.66f*confidence;
+            for (int c=0;c<3;++c) bgr[c]=cv::saturate_cast<uchar>(bgr[c]+w*(p[c]-bgr[c]));
+            if (w>.5f) old=d;
+            ++stats.filled;
+        }
+    }
+    return stats;
+}
+
 namespace {
+
+// Fixed-view offline comparison. Never feed a learned pixel into the map or planning.
+void neuralLayer(const Camera& camera,const MeshView& m,uint64_t id,uint64_t stamp,
+                 cv::Mat& image,cv::Mat1f& depth,const cv::Mat1f& tracks) {
+    namespace fs=std::filesystem;
+    const auto name=std::to_string(id);
+    const nlohmann::json lens={{"width",m.width},{"height",m.height},{"focal",m.focal},
+        {"eye",m.eye},{"axes",m.axes},{"timestamp_ns",stamp},{"frame",id}};
+    if (!camera.camera_dump.empty()) {
+        std::ofstream out(fs::path(camera.camera_dump)/(name+".json"));
+        if (!(out<<lens<<std::endl)) throw std::runtime_error("camera dump failed");
+    }
+    if (camera.neural_layers.empty()) return;
+    const fs::path dir(camera.neural_layers);
+    std::ifstream file(dir/(name+".json"));
+    if (nlohmann::json::parse(file)!=lens) throw std::runtime_error("neural camera mismatch");
+    auto rgba=cv::imread((dir/(name+".png")).string(),cv::IMREAD_UNCHANGED);
+    auto z=cv::imread((dir/(name+".tiff")).string(),cv::IMREAD_UNCHANGED);
+    const auto stats=blendNeuralLayer(rgba,z,tracks,image,depth);
+    LOG_INFO_FMT("[NeuralLayer] frame={} filled={} stabilized={}",id,stats.filled,stats.stabilized);
+}
 
 void rasterCpu(const std::vector<Projected>& pts, cv::Mat& img, cv::Mat1f& z) {
     if (z.empty()) z=cv::Mat1f(img.size(),1.e30f);
@@ -73,6 +135,14 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
         if (!camera.taa) { history->source=int(pose.pose_source); history->id=pose.frame_id; }
     }
     auto view = camera.world(pose);
+    if (camera.virtual_view && perception) {
+        cv::Mat img(view.height,view.width,CV_8UC3,cv::Scalar(37,28,22));
+        cv::Mat1f depth=virtualGround(*perception,meshView(view),img);
+        composite(view,pose,nullptr,camera.ego_vehicle,{},img,depth,perception.get(),Layers::All,
+                  {},navigation.get(),simulation_time,nullptr,camera.vehicle.get(),{},&view,false,false,nullptr);
+        paintLegend(*perception,Layers::All,img);
+        return img;
+    }
     if (points) {
         view.width*=camera.supersample;
         view.height*=camera.supersample;
@@ -82,7 +152,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
             view.height=camera.environment_height;
         }
         cv::Mat img(view.height,view.width,CV_8UC3);
-        cv::Mat1f depth;
+        cv::Mat1f depth,tracks;
         cv::Mat1b from_map;
         if (surfaces || camera.ego_vehicle) depth.create(img.size());
         auto mesh=meshView(view);
@@ -131,7 +201,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 batch.temporal=camera.taa;
                 batch.sample_us=std::chrono::duration_cast<std::chrono::microseconds>(
                     sample_time.time_since_epoch()).count();
-                renderResident(view,*surfaces,batch,img,depth,*history);
+                tracks=renderResident(view,*surfaces,batch,img,depth,*history);
             } else if (!rasterCuda(points->data(),points->size(),mesh,textured?&texture:nullptr,
                             upload_id,img.data,depth.ptr<float>(),from_map.data))
                 throw std::runtime_error("CUDA rasterization failed, try view3d_device=cpu");
@@ -148,6 +218,10 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
             for (const auto& p:*points)
                 if (projectSplat(p,mesh,textured,footprint)) pts.push_back(footprint);
             if (!pts.empty()) rasterCpu(pts,img,depth);
+        }
+        if (!camera.camera_dump.empty() || !camera.neural_layers.empty()) {
+            if (!resident) throw std::runtime_error("neural replay requires resident CUDA rendering");
+            neuralLayer(camera,mesh,pose.frame_id,pose.timestamp_ns,img,depth,tracks);
         }
         const auto layer=body.valid() ? body.get() : VehicleLayer{};
         if (surfaces || camera.ego_vehicle || perception || navigation)

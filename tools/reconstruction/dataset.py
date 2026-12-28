@@ -1,0 +1,106 @@
+"""Calibrated static RGB-D observations for offline scene fitting."""
+import itertools
+import json
+
+import cv2
+import numpy as np
+from scipy.spatial import cKDTree
+
+
+def transform(x, mat):
+    return x @ mat[:3, :3].T + mat[:3, 3]
+
+
+def camera_matrices(camera, pose, scale):
+    # P already compensates for motion between each exposure and the scan.
+    p = np.array(camera['projection']).reshape(3, 4) @ np.linalg.inv(pose)
+    k, r, center = cv2.decomposeProjectionMatrix(p)[:3]
+    k /= k[2, 2]
+    view = np.eye(4)
+    view[:3, :3] = r
+    view[:3, 3] = -r @ (center[:3, 0]/center[3, 0])
+    # gsplat pixel centres are half-integer.
+    k[:2, 2] += .5
+    k[:2] *= scale
+    return k, view
+
+
+def project(x, k, view, width, height):
+    q = transform(x, k @ view[:3])
+    z = q[:, 2]
+    i = np.flatnonzero((z > 1.) & (z < 60) & (q[:, 0] >= 0) & (q[:, 0] < width*z)
+                       & (q[:, 1] >= 0) & (q[:, 1] < height*z))
+    uv = (q[i, :2]/z[i, None]).astype(int)
+    return i, uv[:, 0], uv[:, 1], z[i]
+
+
+def static_scan(world, boxes):
+    keep = np.ones(len(world), bool)
+    corners = []
+    for _, x, y, z, l, w, h, yaw in boxes:
+        c, s = np.cos(yaw), np.sin(yaw)
+        rotation = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+        extent = np.array([l, w, h])*.5 + [.32, .28, .1]
+        center = np.array([x, y, z])
+        near = np.flatnonzero(np.abs(world[:, 0]-x) <= extent[0]+extent[1])
+        local = (world[near]-center) @ rotation
+        keep[near] &= np.any(np.abs(local) > extent, axis=1)
+        cube = np.array(list(itertools.product([-1, 1], repeat=3)))
+        corners.append((cube*extent) @ rotation.T + center)
+    return world[keep], np.array(corners).reshape(-1, 8, 3)
+
+
+def observations(scene, scale, limit, stride):
+    frames = json.loads((scene/'cameras.json').read_text())['frames'][:limit]
+    boxes = json.loads((scene/'offline_boxes.json').read_text())
+    poses = np.loadtxt(scene/'poses.csv', ndmin=2)
+    if len(frames) < stride or len(boxes) < len(frames) or len(poses) < len(frames):
+        raise ValueError('Insufficient frames, poses or moving masks')
+    train, test, samples = [], [], []
+    width, height = 1600//scale, 900//scale
+    for index, frame in enumerate(frames):
+        if frame['frame_id'] != index or poses[index, 0] != index or len(frame['cameras']) != 6:
+            raise ValueError('Mismatched frames')
+        pose = np.eye(4)
+        pose[:3] = poses[index, 1:].reshape(3, 4)
+        points = np.fromfile(scene/f'pointcloud/{index:06d}.bin', '<f4').reshape(-1, 4)[:, :3]
+        xyz, corners = static_scan(transform(points, pose), boxes[index])
+        held = index % stride == stride-1
+        for cam in frame['cameras']:
+            k, view = camera_matrices(cam, pose, 1/scale)
+            image = cv2.imread(str(scene/cam['image']), cv2.IMREAD_REDUCED_COLOR_4 if scale == 4
+                               else cv2.IMREAD_REDUCED_COLOR_2)
+            if image is None or image.shape[:2] != (height, width):
+                raise ValueError(cam['image'])
+            mask = np.ones((height, width), np.uint8)
+            for q in transform(corners, k @ view[:3]):
+                if q[:, 2].min() > .2:
+                    uv = (q[:, :2]/q[:, 2:]).astype(np.int32)
+                    cv2.fillConvexPoly(mask, cv2.convexHull(uv), 0)
+            ids, x, y, z = project(xyz, k, view, width, height)
+            depth = np.full((height, width), np.inf, np.float32)
+            np.minimum.at(depth, (y, x), z)
+            good = (mask[y, x] > 0) & (z <= depth[y, x]+.04)
+            depth[~np.isfinite(depth) | (mask == 0)] = 0
+            if not held:
+                samples.append(np.column_stack((xyz[ids[good]], image[y[good], x[good], ::-1]/255)).astype('f'))
+            (test if held else train).append((k, view, image[:, :, ::-1].copy(), mask, depth))
+    return np.concatenate(samples), train, test
+
+
+def seed_cloud(samples, budget, rng):
+    # Bound the number of primitive centres per voxel before fitting local planes.
+    order = rng.permutation(len(samples))
+    keys = np.floor(samples[order, :3]*12).astype(np.int32)
+    _, first = np.unique(keys.view('V12').ravel(), return_index=True)
+    cloud = samples[order[rng.choice(first, min(len(first), budget), replace=False)]]
+    if len(cloud) < 12:
+        raise ValueError('Too few visible LiDAR returns')
+    xyz = cloud[:, :3]
+    d, idx = cKDTree(xyz).query(xyz, k=12, workers=4)
+    delta = xyz[idx]-xyz[:, None]
+    _, axes = np.linalg.eigh(delta.transpose(0, 2, 1) @ delta)
+    normal = axes[:, :, 0]
+    normal[normal[:, 2] < 0] *= -1
+    r = np.clip(d[:, 4]*.65, .035, .24)
+    return cloud, normal, r

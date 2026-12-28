@@ -325,6 +325,27 @@ void drawMotion(const Motion& obj,const View& lens,cv::Mat& img,std::vector<cv::
 }
 } // namespace
 
+cv::Mat1f virtualGround(const Perception& data,const MeshView& camera,cv::Mat& img) {
+    const View lens(camera);
+    const V normal=data.world_from_lidar.get_minor<3,3>(0,0)*V(-data.plane[0],-data.plane[1],1);
+    const float height=(world(data.world_from_lidar,{0,0,data.plane[2]})-lens.eye).dot(normal);
+    cv::Mat1f depth(img.size(),1.e30f);
+    const float du=normal.dot(lens.right)/lens.focal;
+    const float dv=normal.dot(lens.up)/lens.focal;
+    for (int y=0;y<img.rows;++y) {
+        const float row=normal.dot(lens.forward)+(lens.cy-y)*dv;
+        for (int x=0;x<img.cols;++x) {
+            const float slope=row+(x-lens.cx)*du;
+            if (std::abs(slope)<1.e-5f) continue;
+            const float z=height/slope;
+            if (!(z>.2f && z<lens.far)) continue;
+            depth(y,x)=z;
+            img.at<Pixel>(y,x)=Pixel(65,53,42);
+        }
+    }
+    return depth;
+}
+
 void paintPerception(const Perception& data,Layers layers,const MeshView& camera,
                      const cv::Mat1f& depth,cv::Mat& image) {
     if (layers==Layers::Off) return;

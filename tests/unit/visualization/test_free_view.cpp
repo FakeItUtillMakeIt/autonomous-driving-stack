@@ -28,6 +28,43 @@ namespace {
 
 
 
+TEST(FreeView, StaticNeuralLayerRespectsLiveDepthAndTrackedSilhouettes) {
+    cv::Mat img(8,8,CV_8UC3,cv::Scalar::all(50));
+    cv::Mat rgba(8,8,CV_8UC4,cv::Scalar(130,130,130,255));
+    cv::Mat1w z(8,8,uint16_t(6000));
+    cv::Mat1f depth(8,8,1.e30f),tracks(8,8,1.e30f);
+    tracks(0,0)=8;
+    depth(0,1)=4;
+    depth(0,2)=6;
+    rgba.at<cv::Vec4b>(0,3)[3]=90;
+    auto stats=blendNeuralLayer(rgba,z,tracks,img,depth);
+    EXPECT_EQ(stats.filled,60);
+    EXPECT_EQ(stats.stabilized,1);
+    EXPECT_EQ(img.at<cv::Vec3b>(0,0)[0],50);
+    EXPECT_EQ(img.at<cv::Vec3b>(0,1)[0],50);
+    EXPECT_GT(img.at<cv::Vec3b>(0,2)[0],50);
+    EXPECT_EQ(img.at<cv::Vec3b>(0,3)[0],50);
+    EXPECT_FLOAT_EQ(depth(1,1),6.f);
+    EXPECT_GT(depth(0,0),1.e20f);
+    EXPECT_THROW(blendNeuralLayer(rgba,{},tracks,img,depth),std::runtime_error);
+}
+
+TEST(FreeView, VirtualViewSwitchAndMatchedCameraGuard) {
+    Camera camera(nlohmann::json::object());
+    camera.key('v');
+    EXPECT_TRUE(camera.virtual_view);
+    camera.key('v');
+    EXPECT_FALSE(camera.virtual_view);
+    EXPECT_THROW(Camera(nlohmann::json({{"view3d_render_hz",30},{"view3d_neural_layers","tmp"}})),
+                 std::invalid_argument);
+    Perception data;
+    cv::Mat img(9,9,CV_8UC3,cv::Scalar::all(0));
+    MeshView m{9,9,6,100,{0,0,0},{0,-1,0,0,0,1,1,0,0},{}};
+    const auto depth=virtualGround(data,m,img);
+    EXPECT_NEAR(depth(7,4),3.68f,.001f);
+    EXPECT_GT(depth(2,4),1.e20f);
+}
+
 TEST(FreeView, DisplayLagAndCameraPredictionAreBounded) {
     using namespace std::chrono;
     DisplayLag lag;
@@ -2312,6 +2349,19 @@ TEST(FreeView, PersistentGaussiansFuseInWorldAndRejectVisibilityConflicts) {
     pose.timestamp_ns+=1000000000;
     EXPECT_TRUE(step({},7).empty());
     EXPECT_EQ(memory.retained,0);
+    s.version=60;
+    s.temporal_covariance=true;
+    point.normal_scale=.15f;
+    step({point},7);
+    point.x+=.02f;
+    point.nx=125;
+    point.ny=20;
+    auto fitted=step({point},7);
+    ASSERT_EQ(fitted.size(),1u);
+    EXPECT_EQ(memory.fused,1);
+    EXPECT_FLOAT_EQ(fitted[0].x,point.x);
+    EXPECT_LT(fitted[0].ny,point.ny);
+    EXPECT_GT(fitted[0].normal_scale,.15f);
 }
 
 TEST(FreeView, PersistentGaussiansRequireOppositeRaySupportAndExpireWithoutRefresh) {

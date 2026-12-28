@@ -175,7 +175,7 @@ public:
     void pushData(std::shared_ptr<core::BasePacket> data) override {
         std::lock_guard<std::mutex> lock(input_);
         if (!running_ || !data) return;
-        if (initial_.layers!=Layers::Off && perception_.push(data)) return;
+        if ((initial_.layers!=Layers::Off || initial_.virtual_view || (interactive_ && gaussian_)) && perception_.push(data)) return;
         auto scene = std::make_shared<Scene>();
         if (auto map = std::dynamic_pointer_cast<core::TemporalOccupancyPacket>(data)) {
             if (inset_size_) {
@@ -202,7 +202,7 @@ public:
             scene->dispatch_time=packet->dispatch_time;
             scene->build_start=packet->build_start;
             scene->reset_map=packet->reset_map;
-            if (initial_.layers!=Layers::Off) {
+            if (initial_.layers!=Layers::Off || initial_.virtual_view || interactive_) {
                 scene->perception=perception_.sample(*packet);
                 const auto& info=*scene->perception;
                 LOG_INFO_FMT("[Perception] frame={} occ={} path_points={} moving={} instances={} speeds={} forecasts={}",

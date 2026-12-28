@@ -10,6 +10,8 @@
 
 画面截自 nuScenes `scene-0103` 回放的第 1.60 秒。红色占用区域由 FlashOCC 在线推理生成，蓝色路径由 A* 在线计算，紫色目标轨迹来自 nuScenes 标注回放。视频为 960 × 540、30 FPS，时长约 4 秒。
 
+[RealityView V7 实验与复现](docs/visualization/neural_scene.md)提供连续六相机与激光回放、离线 3DGS 拟合、同机位画质对照及实景和虚拟视图切换。V6 基准保存在 Git 标签 `reality-v6-baseline`。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

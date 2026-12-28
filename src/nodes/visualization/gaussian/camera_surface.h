@@ -47,6 +47,7 @@ struct TextureFrame {
 };
 struct CameraSurfaces {
     bool tiled=false;
+    bool temporal_covariance=false;
     struct DepthStats {
         size_t live=0,temporal=0,filled=0,cross_view=0,rejected=0;
     };

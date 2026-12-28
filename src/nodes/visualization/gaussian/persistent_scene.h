@@ -58,6 +58,23 @@ class PersistentScene {
         p.radius+=w*(old.radius-p.radius);
     }
 
+    // Fit a shared tangent plane from confirmed, compatible measurements.
+    // The signed normal can flip with the camera. Keep the live LiDAR centre.
+    static void fitPlane(Splat& p,const Splat& old,unsigned support) {
+        if (!(p.normal_scale>0 && p.normal_scale<.5f &&
+              old.normal_scale>0 && old.normal_scale<.5f)) return;
+        const V n(p.nx,p.ny,p.nz),m(old.nx,old.ny,old.nz);
+        const float weight=std::min(3u,support);
+        const V axis=cv::normalize(n+m*(n.dot(m)<0 ? -weight : weight));
+        const float residual=axis.dot(xyz(p)-xyz(old))/std::max(.03f,p.radius);
+        const float variance=(p.normal_scale*p.normal_scale+weight*old.normal_scale*old.normal_scale+
+                              std::min(.09f,residual*residual))/(1+weight);
+        p.normal_scale=std::clamp(std::sqrt(variance),.06f,.48f);
+        p.nx=std::lround(127*axis[0]);
+        p.ny=std::lround(127*axis[1]);
+        p.nz=std::lround(127*axis[2]);
+    }
+
     enum class Evidence { Unknown, Occluded, Free, Confirmed };
     // All in-frame cameras can veto reuse. A farther return traverses the
     // remembered point (retire it); a nearer one merely occludes it.
@@ -156,6 +173,7 @@ public:
                 if (surface.version>=57) {
                     p.x=current[0]; p.y=current[1]; p.z=current[2];
                 }
+                if (surface.temporal_covariance && surface.version>=57) fitPlane(p,cell.p,cell.support);
                 n=std::min(8u,cell.support+1);
                 ++fused;
             }

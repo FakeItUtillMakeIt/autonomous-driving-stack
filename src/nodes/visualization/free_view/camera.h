@@ -17,6 +17,8 @@ struct Camera {
     int supersample = 1, environment_height=0;
     Layers layers=Layers::Off;
     bool ego_vehicle = false, show_inset = true, taa = false;
+    std::string camera_dump, neural_layers;
+    bool virtual_view=false;
     bool follow = true, rotating = false;
 
     explicit Camera(const nlohmann::json& params);

@@ -34,6 +34,10 @@ TEST(FreeView, NativeSceneRejectsConflictingInputs) {
                            {"view3d_neural_layers","unused"}};
     EXPECT_THROW((void)Camera(config),std::invalid_argument);
     config.erase("view3d_neural_layers");
+    config["view3d_gaussian_refine"]=true;
+    config["view3d_gaussian_background"]="black";
+    EXPECT_THROW((void)Camera(config),std::invalid_argument);
+    config["view3d_gaussian_background"]="distant";
     config["view3d_device"]="cpu";
     EXPECT_THROW((void)Camera(config),std::invalid_argument);
 }
@@ -78,6 +82,32 @@ TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     draw(1,222);
     EXPECT_NEAR(image(16,17)[0],230,1);
     EXPECT_NEAR(depth(16,17),8,.001);
+    // A valid green road texture only affects static, matching depth. The
+    // moving instance must never receive road paint or drift when it vanishes.
+    cv::Mat4b road(80,80,cv::Vec4b(0,255,0,1));
+    NativeRefinement ref;
+    ref.road=road.data; ref.width=80; ref.height=80;
+    ref.inverse[2]=5; ref.inverse[5]=5; ref.inverse[8]=.125f;
+    auto refine=[&](int frame) {
+        renderer->render(m,frame,frame ? 222 : 111,image.data,depth.ptr<float>(),false,residual.data,&ref);
+    };
+    refine(1);
+    EXPECT_GT(image(16,17)[1],180);
+    EXPECT_NEAR(depth(16,17),8,.001);
+    EXPECT_NEAR(residual(16,17),26,1);
+    road.setTo(cv::Scalar(0,255,0,0));
+    refine(1);
+    EXPECT_EQ(image(16,17)[1],0);
+    road.setTo(cv::Scalar(0,255,0,1));
+    ref.inverse[8]=.2f;
+    refine(1);
+    EXPECT_EQ(image(16,17)[1],0);
+    ref.motion_ns=50;
+    ref.inverse[8]=1.f/((4*.8f+8*.18f)/.98f);
+    ref.inverse[2]=ref.inverse[5]=40*ref.inverse[8];
+    refine(0);
+    EXPECT_EQ(image(16,17)[1],0);
+    EXPECT_NEAR(image(16,17)[2],204,1);
     m.eye[0]=100;
     image.setTo(cv::Scalar(11,22,33));
     depth.setTo(12);
@@ -87,6 +117,43 @@ TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     draw(0,111);
     EXPECT_EQ(cv::countNonZero(image.reshape(1)),0);
     EXPECT_GT(depth(16,17),1.e20f);
+}
+
+TEST(FreeView, NativeInstanceUsesAdjacentPosesOnlyWithinRecording) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-native-motion.rvgs";
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(data),sizeof(data)); };
+        out.write("RVGS0001",8);
+        const unsigned header[]={1,3,2,4};
+        const uint64_t times[]={100000000,200000000,900000000};
+        const unsigned ids[]={1};
+        const float poses[]={0,0,0,1,0, -1,0,0,1,0, 0,0,0,1,0, 1,0,0,1,0,
+                             0,0,0,1,0, -1,0,0,1,0};
+        const float geometry[]={0,0,5,.01,0,0,.01,0,.01,.95};
+        const float sh[12]={};
+        write(header); write(times); write(ids); write(poses); write(geometry); write(sh);
+        ASSERT_TRUE(out.good());
+    }
+    auto renderer=loadNativeScene(path.string());
+    std::filesystem::remove(path);
+    MeshView m{41,41,40,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat3b image(41,41);
+    cv::Mat1f depth(41,41);
+    auto center=[&](int frame,int64_t delta) {
+        NativeRefinement ref;
+        ref.motion_ns=delta;
+        renderer->render(m,frame,frame ? 200000000 : 100000000,image.data,depth.ptr<float>(),false,nullptr,&ref);
+        cv::Point maximum;
+        cv::minMaxLoc(image.reshape(1),nullptr,nullptr,nullptr,&maximum);
+        return maximum.x/3;
+    };
+    EXPECT_EQ(center(0,0),12);
+    EXPECT_EQ(center(0,-50000000),12);
+    EXPECT_EQ(center(0,50000000),20);
+    EXPECT_EQ(center(1,-50000000),20);
+    EXPECT_EQ(center(1,50000000),28);
 }
 
 TEST(FreeView, StaticNeuralLayerRespectsLiveDepthAndTrackedSilhouettes) {
@@ -142,6 +209,7 @@ TEST(FreeView, DisplayLagAndCameraPredictionAreBounded) {
     Scene out=*b;
     EXPECT_TRUE(coastCamera(out,h,b->sample_time+milliseconds(50)));
     EXPECT_FLOAT_EQ(out.pose.ego_x,1.5f);
+    EXPECT_EQ(out.motion_ns,50000000);
     EXPECT_FLOAT_EQ(b->pose.ego_x,1.f);
     EXPECT_FALSE(coastCamera(out,h,b->sample_time+milliseconds(90)));
     b->reset_map=true;
@@ -1340,6 +1408,8 @@ TEST(FreeView, TimelineInterpolatesShortestYawAndKeepsWorldGeometry) {
     a->dispatch_time=a->sample_time-75ms;
     b->dispatch_time=b->sample_time-65ms;
     b->pose.frame_id=1;
+    a->pose.timestamp_ns=100000000;
+    b->pose.timestamp_ns=220000000;
     a->pose.ego_yaw=179*CV_PI/180;
     b->pose.ego_yaw=-179*CV_PI/180;
     b->pose.ego_x=3;
@@ -1350,6 +1420,8 @@ TEST(FreeView, TimelineInterpolatesShortestYawAndKeepsWorldGeometry) {
     auto first=sampleScene(frames,a->sample_time+33333334ns,between);
     EXPECT_TRUE(between);
     EXPECT_EQ(first.points,a->points);
+    EXPECT_NEAR(first.motion_ns,40000000,10);
+    EXPECT_EQ(first.pose.timestamp_ns,a->pose.timestamp_ns);
     EXPECT_EQ(first.dispatch_time,a->dispatch_time);
     EXPECT_NEAR(first.pose.ego_x,1,1.e-4);
     EXPECT_NEAR(first.pose.ego_y,2,1.e-4);
@@ -1357,6 +1429,8 @@ TEST(FreeView, TimelineInterpolatesShortestYawAndKeepsWorldGeometry) {
     EXPECT_NEAR(first.pose.ego_yaw,179.66667*CV_PI/180,1.e-5);
     auto second=sampleScene(frames,a->sample_time+66666668ns,between);
     EXPECT_EQ(second.points,b->points);
+    EXPECT_NEAR(second.motion_ns,-40000000,10);
+    EXPECT_EQ(second.pose.timestamp_ns,b->pose.timestamp_ns);
     EXPECT_EQ(second.dispatch_time,b->dispatch_time);
     EXPECT_NEAR(second.pose.ego_x,2,1.e-4);
     EXPECT_FLOAT_EQ(a->pose.ego_x,0);

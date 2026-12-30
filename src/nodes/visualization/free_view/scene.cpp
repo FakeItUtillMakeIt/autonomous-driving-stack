@@ -222,7 +222,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
         if (camera.native_scene && (!gpu || (!direct && !resident)))
             throw std::runtime_error("Native scene requires CUDA and a resident renderer for the online backdrop");
         std::future<VehicleLayer> body;
-        if (resident && camera.ego_vehicle && camera.vehicle) {
+        if ((resident || (camera.gaussian_refine && surfaces && history)) && camera.ego_vehicle && camera.vehicle) {
             const float height=simulation_time<0 ? -surfaces->plane[2] : 1.84f;
             body=std::async(std::launch::async,[&,height,motion=history->wheels] {
                 return prepareVehicle(output,pose,height,*camera.vehicle,motion,surfaces->ego_light);
@@ -287,8 +287,24 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
             cv::Mat1b residual;
             if (camera.background==Camera::Background::Distant && surfaces)
                 residual.create(img.size());
+            NativeRefinement refinement;
+            if (camera.gaussian_refine) {
+                refinement.motion_ns=motion_ns;
+                if (surfaces && !surfaces->road.empty() && surfaces->road.isContinuous()) {
+                    auto local=surfaces->road_to_world.get_minor<3,3>(0,0);
+                    for (int i=0;i<3;++i) local(i,2)-=mesh.eye[i];
+                    cv::Matx33f inverse;
+                    if (cv::invert(cv::Matx33f(mesh.axes)*local,inverse)) {
+                        std::copy_n(inverse.val,9,refinement.inverse);
+                        refinement.road=surfaces->road.data;
+                        refinement.width=surfaces->road.cols;
+                        refinement.height=surfaces->road.rows;
+                    }
+                }
+            }
             camera.native_scene->render(mesh,pose.frame_id,pose.timestamp_ns,img.data,
-                                        depth.ptr<float>(),!direct,residual.data);
+                                        depth.ptr<float>(),!direct,residual.data,
+                                        camera.gaussian_refine ? &refinement : nullptr);
             if (!residual.empty()) distantBackground(mesh,*surfaces,pose,residual,img);
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin);
             LOG_INFO_FMT("[NativeScene] frame={} render_ms={:.3f}",pose.frame_id,ms.count());

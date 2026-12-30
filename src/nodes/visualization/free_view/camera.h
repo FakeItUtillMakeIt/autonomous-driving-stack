@@ -23,7 +23,7 @@ struct Camera {
     std::shared_ptr<NativeScene> native_scene;
     enum class Background { Online, Distant, Black };
     Background background=Background::Distant;
-    bool virtual_view=false;
+    bool virtual_view=false, gaussian_refine=false;
     bool follow = true, rotating = false;
 
     explicit Camera(const nlohmann::json& params);

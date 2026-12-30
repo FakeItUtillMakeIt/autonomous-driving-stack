@@ -35,7 +35,7 @@ class ViewHistory {
 public:
     const TextureAtlas& atlas() const { return atlas_; }
     void update(CameraSurfaces& out,const core::EgoPosePacket& pose,
-                const std::vector<core::CameraColorObservation>& cams) {
+                const std::vector<core::CameraColorObservation>& cams,bool lighting_only=false) {
         out.candidates.clear();
         out.atlas.reset();
         if (pose.reset_map || !pose.valid || pose.degraded || !last_.valid ||
@@ -49,6 +49,7 @@ public:
         last_=pose;
         if (!pose.valid || pose.degraded || cams.empty() || cams.size()!=out.grids.size()) return;
         if (out.version>=59) out.ego_light=ambient(out.pixels);
+        if (lighting_only) return;
         while (!frames_.empty() && pose.timestamp_ns-frames_.front().front()->timestamp>2000000000ULL)
             frames_.pop_front();
         for (const auto& f:frames_) for (const auto& cam:f)

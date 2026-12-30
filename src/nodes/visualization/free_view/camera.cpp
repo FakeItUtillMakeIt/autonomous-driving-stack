@@ -25,6 +25,9 @@ Camera::Camera(const nlohmann::json& j) {
     if (!scene.empty() && (!neural_layers.empty() || j.value("view3d_device","auto")=="cpu" ||
                            j.value("view3d_renderer","raycast")!="gaussian"))
         throw std::invalid_argument("native scene requires CUDA Gaussian rendering without precomputed layers");
+    gaussian_refine=j.value("view3d_gaussian_refine",false);
+    if (gaussian_refine && (scene.empty() || background!=Background::Distant))
+        throw std::invalid_argument("Gaussian refinement requires an RVGS scene with distant background");
     virtual_view=j.value("view3d_virtual",false);
     if (virtual_view && (!camera_dump.empty() || !neural_layers.empty()))
         throw std::invalid_argument("virtual mode cannot export or composite neural layers");

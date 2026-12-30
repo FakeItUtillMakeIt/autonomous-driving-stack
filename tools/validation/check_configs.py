@@ -7,7 +7,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_FILES = {"model_path", "weights_path", "camera_engine", "depth_engine"}
-FILES = MODEL_FILES | {"history_database", "timestamp_manifest", "pose_file", "camera_manifest",
+FILES = MODEL_FILES | {"view3d_gaussian_scene", "history_database", "timestamp_manifest", "pose_file", "camera_manifest",
          "calib_velo_to_cam", "calib_cam_to_cam", "tracks_file",
          "view3d_navigation_route", "view3d_navigation_trajectory",
          "view3d_navigation_summary", "view3d_navigation_local_plans", "global_route_csv",
@@ -65,7 +65,15 @@ def validate(config, work_dir, models_only=False):
         for key in required:
             if not params.get(key):
                 raise ValueError(f"missing {name}.{key}")
+        if kind == "free_view_visualizer" and params.get("view3d_gaussian_refine") and (
+                not params.get("view3d_gaussian_scene") or
+                params.get("view3d_gaussian_background", "distant") != "distant"):
+            raise ValueError(f"{name} Gaussian refinement requires an RVGS scene with distant background")
         if kind == "gaussian_map":
+            if params.get("native_context_only") and (
+                    params.get("reality_version", 10) < 58 or not params.get("surface_constraints") or
+                    any(params.get(k) for k in ("gaussian_training_file", "multiview_training_file", "ply_path"))):
+                raise ValueError(f"{name} native_context_only requires V5.8+ constrained surfaces without map export")
             dense = params.get("dense_splat_budget", 0)
             keys = params.get("dense_keyframes", 0)
             if (type(dense) is not int or not 0 <= dense <= 200000 or
@@ -126,6 +134,12 @@ def validate(config, work_dir, models_only=False):
         raise ValueError("missing source -> infer edge")
     params = {n["id"]: n.get("params", {}) for n in config["nodes"]}
     for name, kind in nodes.items():
+        if kind == "gaussian_map" and params[name].get("native_context_only"):
+            sinks = [params[dst] for dst in downstream[name] if nodes[dst] == "free_view_visualizer"]
+            if not sinks or any(not sink.get("view3d_gaussian_scene") or
+                                sink.get("view3d_gaussian_background", "distant") != "distant"
+                                for sink in sinks):
+                raise ValueError(f"{name} native_context_only requires an RVGS viewer with distant background")
         if kind != "occupancy_fusion":
             continue
         inputs = [src for src, targets in downstream.items() for dst in targets if dst == name]

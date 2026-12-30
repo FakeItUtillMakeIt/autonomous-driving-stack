@@ -35,6 +35,8 @@ inline Scene sampleScene(const History& frames, RenderClock::time_point at,
     out.pose.ego_y=mix(a.pose.ego_y,b.pose.ego_y);
     out.pose.ego_z=mix(a.pose.ego_z,b.pose.ego_z);
     out.pose.ego_yaw=a.pose.ego_yaw+f*std::remainder(b.pose.ego_yaw-a.pose.ego_yaw,float(2*CV_PI));
+    if (b.pose.timestamp_ns>a.pose.timestamp_ns && b.pose.timestamp_ns-a.pose.timestamp_ns<=250000000)
+        out.motion_ns=std::llround((double(f)-(f<.5f ? 0 : 1))*(b.pose.timestamp_ns-a.pose.timestamp_ns));
     out.sample_time=at;
     return out;
 }
@@ -73,6 +75,9 @@ inline bool coastCamera(Scene& out, const History& frames, RenderClock::time_poi
     out.pose.ego_x+=dx*f;
     out.pose.ego_y+=dy*f;
     out.pose.ego_yaw+=yaw*f;
+    // The recording already has poses for the next exposure. Do not extrapolate
+    // any sensor packet, detection, or planning state.
+    out.motion_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(std::min(ahead,dt)).count();
     return true;
 }
 } // namespace lidar_core::nodes::view

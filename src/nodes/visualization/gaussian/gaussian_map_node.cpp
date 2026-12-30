@@ -136,7 +136,11 @@ public:
             throw std::invalid_argument("Use V2.5 or V3.5 alone for multiview export");
         if (((version_<50 || version_>60) && (version_<40 || version_>45) && (version_<30 || version_>35) && (version_<20 || version_>25) && (version_<10 || version_>15)) || (version_>10 && !reality_))
             throw std::invalid_argument("reality_version expects 10..15, 20..25, 30..35, 40..45 or 50..60 with reality_view");
-        if (version_>=20) {
+        native_context_=p.value("native_context_only",false);
+        if (native_context_ && (version_<58 || !constrain_ || !training_path_.empty() ||
+                                !scene_capture_.empty() || !p.value("ply_path","").empty()))
+            throw std::invalid_argument("native_context_only needs V5.8+ constrained surfaces without map export");
+        if (version_>=20 && !native_context_) {
             const auto path=p.value("gaussian_network",std::string{});
             std::ifstream input(path);
             if (!dense_budget_ || !input)
@@ -205,7 +209,7 @@ public:
         }
         dense_.network=network_;
         dense_.decoder=decoder_;
-        if (version_>=35 && gpu_decoder_) dense_.device=decoder_->device();
+        if (version_>=35 && gpu_decoder_ && !native_context_) dense_.device=decoder_->device();
         if (!scene_capture_.empty()) {
             dense_.multiview_capture=true;
             dense_.record(scene_capture_);
@@ -292,7 +296,7 @@ public:
                             if (!cameras_->loadFrame(cloud->frame_id,batch->cameras,batch->rgb,images.get()))
                                 throw std::runtime_error("missing camera images");
                             std::future<Points> colors;
-                            if (version_>=58) colors=std::async(std::launch::async,[this,cloud,batch] {
+                            if (version_>=58 && !native_context_) colors=std::async(std::launch::async,[this,cloud,batch] {
                                 return colorCloud(cloud->points,batch->cameras,options_.radius);
                             });
                             batch->depth=estimate(batch->cameras,*cloud);
@@ -449,7 +453,7 @@ private:
         const auto id=frame.cloud->frame_id;
         const auto& pose=*frame.pose;
         Points local=!engine_path_.empty() ? std::move(result.supplement) : loadSupplement(supplement_,id,options_.radius);
-        auto raw=semantic_only_ ? occupancySurface(*frame.semantics) :
+        auto raw=native_context_ ? Points{} : semantic_only_ ? occupancySurface(*frame.semantics) :
                  colors ? std::move(*colors) : colorCloud(frame.cloud->points,cameras,options_.radius);
         const auto extra=local.size();
         const auto raw_count=raw.size();
@@ -539,6 +543,12 @@ private:
                 output.close();
             }
             road_.update(*surfaces,pose.transform,cameras,id,road_history_);
+            if (native_context_) {
+                // RVGS owns both static and instance geometry. Retain only the
+                // calibrated road, camera rays, images and ego lighting.
+                views_.update(*surfaces,pose,cameras,true);
+                return surfaces;
+            }
             const auto mesh_end=Clock::now();
             // Dense predictions only read grids, plane and road. Instance
             // fitting and the atlas own occluders and full-resolution pixels.
@@ -611,6 +621,14 @@ private:
             }
             return surfaces;
         };
+        if (native_context_) {
+            out->native_context_only=true;
+            out->points=std::make_shared<Points>();
+            out->surfaces=buildMesh();
+            LOG_INFO_FMT("[NativeContext] frame={} cameras={} build_ms={:.2f}",id,cameras.size(),
+                         std::chrono::duration<double,std::milli>(Clock::now()-started).count());
+            return out;
+        }
         std::future<std::shared_ptr<CameraSurfaces>> mesh;
         if (textured_) {
             if (period_!=Clock::duration::zero()) mesh=std::async(std::launch::async,buildMesh);
@@ -629,7 +647,7 @@ private:
         return out;
     }
 
-    bool input_paced_=false, semantic_only_=false;
+    bool input_paced_=false, semantic_only_=false, native_context_=false;
     Clock::duration period_{};
     Clock::time_point next_{};
     MapOptions options_;

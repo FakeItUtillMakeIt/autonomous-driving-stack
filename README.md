@@ -16,6 +16,8 @@
 
 [V7.2 原生高斯场景渲染](docs/visualization/native_v72.md)复用混合训练模型，在 FreeView 中直接加载 RVGS 场景，支持自由视角、绕车回放和独立渲染。
 
+[V7.3 实时高斯渲染增强](docs/visualization/refined_v73.md)复用已重建的 RVGS，按深度和可见性融合路面纹理，并在显示时钟上插值运动实例。通过 `--gaussian-refine` 启用。原有纯视觉、纯占用和 V7.2 配置保持可用。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

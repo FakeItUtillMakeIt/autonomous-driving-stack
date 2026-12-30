@@ -12,9 +12,9 @@ from gsplat.exporter import export_splats
 from torch.nn.functional import normalize
 
 if __package__:
-    from .scene import gpu, initial, place
+    from .scene import gpu, rotate, initial, place
 else:
-    from scene import gpu, initial, place
+    from scene import gpu, rotate, initial, place
 
 
 def seed(cache, budget, degree, rng):
@@ -112,15 +112,18 @@ class Capture:
 def visible(points, ids, objects, view, k, offset, width=800, height=450):
     xyz = points[:, :3].contiguous()
     t = objects[ids[offset:]]
-    c, s = t[:, 3], t[:, 4]
-    x, y, z = xyz[offset:].unbind(1)
-    xyz[offset:] = torch.stack((c*x-s*y, s*x+c*y, z), 1)+t[:, :3]
+    if t.shape[1] == 7:
+        xyz[offset:] = rotate(xyz[offset:], t[:, 3:])+t[:, :3]
+    else:
+        c, s = t[:, 3], t[:, 4]
+        x, y, z = xyz[offset:].unbind(1)
+        xyz[offset:] = torch.stack((c*x-s*y, s*x+c*y, z), 1)+t[:, :3]
     p = k @ view[:3]
     u, v, z = (xyz @ p[:, :3].T+p[:, 3]).unbind(1)
     margin = k[0, 0]*.7
     keep = ((z > .25) & (z < 65) & (u > -margin) & (v > -margin) &
             (u < width*z+margin) & (v < height*z+margin))
-    keep[offset:] &= (c.abs()+s.abs()) > 0
+    keep[offset:] &= t[:, 3:].abs().sum(1) > 0
     return torch.where(keep)[0]
 
 

@@ -18,7 +18,9 @@ try:
     from tools.reconstruction.quality import Capture, Cloud, corrected, visible
     from tools.reconstruction.refine_actors import Recording
     from tools.reconstruction.refine_static import frustum, gradient_loss, plane_anchors
-    from tools.reconstruction.scene import frame_model
+    from tools.reconstruction.scene import frame_model, place
+    from tools.reconstruction.layers import exposure_pose, load_layers, move_returns, quaternion_poses
+    from tools.nuscenes.prepare_continuous import actor_layer
 except ModuleNotFoundError as error:
     if error.name not in ('torch', 'gsplat', 'cv2', 'numpy', 'scipy'):
         raise
@@ -28,6 +30,39 @@ except ModuleNotFoundError as error:
 
 
 class Quality(unittest.TestCase):
+    def test_layer_ids_include_static_and_reject_mismatched_recordings(self):
+        self.assertEqual(actor_layer('human.pedestrian.adult'), 'pedestrian')
+        self.assertEqual(actor_layer('vehicle.bicycle'), 'rider')
+        self.assertEqual(actor_layer('vehicle.car'), 'vehicle')
+        capture = dict(scene='one', frames=[dict(lidar_timestamp=1)])
+        meta = dict(version=1, scene='one', lidar_us=[1], actors=[dict(id=2, layer='rider')])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path/'offline_layers.json').write_text(json.dumps(meta))
+            self.assertEqual(load_layers(path, capture, [[[1]]], 3).tolist(), [0, 4, 3])
+            with self.assertRaises(ValueError):
+                load_layers(path, capture, [[[0]]], 3)
+            with self.assertRaises(ValueError):
+                load_layers(path, dict(capture, scene='two'), [[[1]]], 3)
+
+    def test_exposure_interpolation_wrap_and_absence(self):
+        t = np.array([0, 100000000], dtype=np.uint64)
+        yaw = np.deg2rad([179., -179.])
+        poses = np.zeros((2, 3, 5))
+        poses[:, 0, 3] = 1
+        poses[:, 1, 3:] = np.stack((np.cos(yaw), np.sin(yaw)), axis=1)
+        poses[1, 1, 0] = 2
+        poses[1, 2, 3] = 1
+        poses = quaternion_poses(poses)
+        mid = exposure_pose(t, poses, 0, 50000)
+        np.testing.assert_array_equal(mid[2], 0)
+        xyz = np.array([[1., 1, 0], [1., 0, 0]], dtype=np.float32)
+        moved = move_returns(xyz, np.array([0, 1]), mid)
+        np.testing.assert_allclose(moved, [[1, 1, 0], [0, 0, 0]], atol=1e-6)
+        actual, _ = place(torch.from_numpy(xyz), torch.zeros(2, 4), torch.from_numpy(mid[:2]))
+        np.testing.assert_allclose(actual.numpy(), moved, atol=1e-6)
+        np.testing.assert_array_equal(exposure_pose([0, 300000000], poses, 0, 50000), poses[0])
+
     def test_static_exclusions_apply_to_repeated_exposures_and_plane_samples(self):
         with tempfile.TemporaryDirectory() as tmp:
             scene = Path(tmp)

@@ -34,7 +34,21 @@ def initial(samples, budget, rng):
     return params, gpu(xyz.copy()), gpu(normal)
 
 
+def rotate(xyz, q):
+    v = q[:, 1:]
+    cross = 2*torch.linalg.cross(v, xyz)
+    return xyz+q[:, :1]*cross+torch.linalg.cross(v, cross)
+
+
+def compose(a, b):
+    av, bv = a[:, 1:], b[:, 1:]
+    return torch.cat((a[:, :1]*b[:, :1]-(av*bv).sum(1, keepdim=True),
+                      a[:, :1]*bv+b[:, :1]*av+torch.linalg.cross(av, bv)), dim=1)
+
+
 def place(xyz, q, t):
+    if t.shape[1] == 7:
+        return rotate(xyz, t[:, 3:])+t[:, :3], compose(t[:, 3:], q)
     # Object yaw is supplied by interpolated annotations, not an online prediction.
     c, s = t[:, 3], t[:, 4]
     x, y, z = xyz.unbind(1)

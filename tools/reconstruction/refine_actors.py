@@ -13,10 +13,12 @@ from torch.nn.functional import normalize
 
 if __package__:
     from .dataset import camera_matrices, local_points, project, transform
+    from .layers import exposure_pose, load_layers, move_returns, object_table, quaternion_poses
     from .quality import Cloud, visible
     from .scene import gpu, place
 else:
     from dataset import camera_matrices, local_points, project, transform
+    from layers import exposure_pose, load_layers, move_returns, object_table, quaternion_poses
     from quality import Cloud, visible
     from scene import gpu, place
 
@@ -122,8 +124,9 @@ class Recording:
         return len(rows)
 
 
-def observations(scene, model, stride):
-    frames = json.loads((scene/'cameras.json').read_text())['frames']
+def observations(scene, model, stride, *, layered=False):
+    capture = json.loads((scene/'cameras.json').read_text())
+    frames = capture['frames']
     boxes = json.loads((scene/'offline_boxes.json').read_text())
     poses = np.loadtxt(scene/'poses.csv', ndmin=2)
     if (len(boxes) != len(frames) or len(poses) != len(frames) or
@@ -131,25 +134,38 @@ def observations(scene, model, stride):
         raise ValueError('RVGS timestamps and capture must match')
     excluded = {(c['name'], c['timestamp']) for f in frames[stride-1::stride] for c in f['cameras']}
     active = set(np.unique(model.ids)) - {0}
+    if layered:
+        tracks = model.poses.shape[1]
+        model.layers = load_layers(scene, capture, boxes, tracks)
+        reference = quaternion_poses(np.stack([object_table(group, tracks) for group in boxes]))
+        trajectory = quaternion_poses(model.poses)
+        if not np.array_equal(reference[:, :, 3:].any(2), trajectory[:, :, 3:].any(2)):
+            raise ValueError('RVGS instance visibility differs from replay')
+        active &= set(np.flatnonzero(model.layers == 1))
     train, test = [], []
     for i, frame in enumerate(frames):
         if frame['frame_id'] != i or poses[i, 0] != i:
             raise ValueError('Mismatched pose or frame')
-        # The replay labels store dimensions, not a category. Exclude pedestrian-sized boxes.
-        cars = {b[0]+1 for b in boxes[i] if b[4] >= 2.4 and b[5] >= 1.15} & active
+        # Retain the legacy size heuristic only for recordings without metadata.
+        cars = {b[0]+1 for b in boxes[i] if layered or (b[4] >= 2.4 and b[5] >= 1.15)} & active
         if not cars:
             continue
         pose = np.eye(4)
         pose[:3] = poses[i, 1:].reshape(3, 4)
         points = np.fromfile(scene/f'pointcloud/{i:06d}.bin', '<f4').reshape(-1, 4)[:, :3]
         world = transform(points, pose)
-        _, labels = local_points(world, boxes[i])
+        local, labels = local_points(world, boxes[i])
         held = i % stride == stride-1
         for cam in frame['cameras']:
             if not held and (cam['name'], cam['timestamp']) in excluded:
                 continue
             k, view = camera_matrices(cam, pose, .5)
-            idx, x, y, z = project(world, k, view, 800, 450)
+            points, table = world, model.poses[i]
+            if layered:
+                measured = exposure_pose(model.times, reference, i, cam['timestamp'])
+                points = move_returns(local, labels, measured)
+                table = exposure_pose(model.times, trajectory, i, cam['timestamp'])
+            idx, x, y, z = project(points, k, view, 800, 450)
             depth = np.full((450, 800), np.inf, np.float32)
             np.minimum.at(depth, (y, x), z)
             front = z <= depth[y, x]+1.e-5
@@ -157,7 +173,7 @@ def observations(scene, model, stride):
                 mask = front & (labels[idx] == actor)
                 if mask.sum() < 6:
                     continue
-                item = (i, actor, scene/cam['image'], k, view, x[mask], y[mask], z[mask])
+                item = (i, actor, scene/cam['image'], k, view, x[mask], y[mask], z[mask], table)
                 (test if held else train).append(item)
     if not train or not test:
         raise ValueError('Need visible vehicle returns in both training and holdout sets')
@@ -165,7 +181,7 @@ def observations(scene, model, stride):
 
 
 def sample(model, cloud, item, training):
-    i, actor, path, k, view, x, y, z = item
+    i, actor, path, k, view, x, y, z, table = item
     image = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_2)
     if image is None or image.shape[:2] != (450, 800):
         raise ValueError(str(path))
@@ -175,7 +191,7 @@ def sample(model, cloud, item, training):
     w, h = int(x1-x0), int(y1-y0)
     k = k.copy()
     k[:2, 2] -= (x0, y0)
-    k, view, objects = gpu(k), gpu(view), gpu(model.poses[i])
+    k, view, objects = gpu(k), gpu(view), gpu(table)
     index = visible(cloud.data, cloud.ids, objects, view, k, cloud.offset, w, h)
     ids = cloud.ids[index]
     chosen = torch.where(ids == actor)[0]

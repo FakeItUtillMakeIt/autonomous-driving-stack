@@ -4,6 +4,27 @@
 
 namespace lidar_core::nodes::view {
 
+struct NativeCamera {
+    float rays[9]{}, eye[3]{}, gain=1;
+    const unsigned char* bgr=nullptr;
+    const GridVertex* grid=nullptr;
+};
+
+struct NativeRefinement {
+    int64_t motion_ns=0;
+    int quality=73;
+    bool temporal=false,reset=false;
+    int pose_source=0;
+    uint64_t upload_id=0;
+    int cameras=0, grid_width=0, grid_height=0;
+    float ground_height=0;
+    NativeCamera views[6]{};
+    // Homography from normalized image rays to (road texel u, v, 1) / camera Z.
+    float inverse[9]{};
+    const unsigned char* road=nullptr; // packed BGR + validity, host memory
+    int width=0,height=0;
+};
+
 // Immutable scene parameters and a reusable CUDA workspace shared by camera copies.
 class NativeScene {
 public:
@@ -12,7 +33,8 @@ public:
     // Optional residual transmittance in [0,255] for far-field camera compositing.
     virtual void render(const MeshView& camera, uint64_t frame, uint64_t timestamp,
                         unsigned char* bgr, float* depth, bool backdrop,
-                        unsigned char* transmittance=nullptr) = 0;
+                        unsigned char* transmittance=nullptr,
+                        const NativeRefinement* refinement=nullptr) = 0;
 };
 
 std::shared_ptr<NativeScene> loadNativeScene(const std::string& path);

@@ -1,4 +1,5 @@
 #include "gaussian_map.h"
+#include "nodes/visualization/free_view/scene.h"
 #include "nodes/source/replay/decoded_images.h"
 #include "nodes/source/replay/track_replay.h"
 #include "camera_surface.h"
@@ -135,7 +136,11 @@ public:
             throw std::invalid_argument("Use V2.5 or V3.5 alone for multiview export");
         if (((version_<50 || version_>60) && (version_<40 || version_>45) && (version_<30 || version_>35) && (version_<20 || version_>25) && (version_<10 || version_>15)) || (version_>10 && !reality_))
             throw std::invalid_argument("reality_version expects 10..15, 20..25, 30..35, 40..45 or 50..60 with reality_view");
-        if (version_>=20) {
+        native_context_=p.value("native_context_only",false);
+        if (native_context_ && (version_<58 || !constrain_ || !training_path_.empty() ||
+                                !scene_capture_.empty() || !p.value("ply_path","").empty()))
+            throw std::invalid_argument("native_context_only needs V5.8+ constrained surfaces without map export");
+        if (version_>=20 && !native_context_) {
             const auto path=p.value("gaussian_network",std::string{});
             std::ifstream input(path);
             if (!dense_budget_ || !input)
@@ -164,6 +169,13 @@ public:
             replay_=loadTrackFrames(file);
         }
         length_x_=!file.empty() || p.value("track_length_x",false);
+        semantic_only_=p.value("semantic_only",false);
+        if (semantic_only_) {
+            if (!from_occupancy_ || textured_ || reality_ || !engine_path_.empty() ||
+                !surface_dir_.empty() || !supplement_.empty() || temporal_depth_)
+                throw std::invalid_argument("semantic_only requires untextured occupancy without depth inputs");
+            return;
+        }
         core::CameraProjectorConfig cfg;
         cfg.manifest_path=p.at("camera_manifest").get<std::string>();
         cfg.min_depth=p.value("camera_min_depth",.2f);
@@ -174,7 +186,7 @@ public:
 
     bool start() override {
         if (running_) return true;
-        if (!cameras_->loadManifest()) return false;
+        if (cameras_ && !cameras_->loadManifest()) return false;
         if (!depth_dump_.empty()) std::filesystem::create_directories(depth_dump_);
         if (!engine_path_.empty()) {
 #ifndef WITH_DEPTH_TRT
@@ -197,7 +209,7 @@ public:
         }
         dense_.network=network_;
         dense_.decoder=decoder_;
-        if (version_>=35 && gpu_decoder_) dense_.device=decoder_->device();
+        if (version_>=35 && gpu_decoder_ && !native_context_) dense_.device=decoder_->device();
         if (!scene_capture_.empty()) {
             dense_.multiview_capture=true;
             dense_.record(scene_capture_);
@@ -254,8 +266,12 @@ public:
                 auto anchors=std::make_shared<core::PointCloudPacket>();
                 anchors->frame_id=id;
                 anchors->timestamp_ns=grid->timestamp_ns;
-                anchors->points=occupancyAnchors(*grid,sensor_height_);
-                LOG_INFO_FMT("[GaussianMap] frame={} occupancy_anchors={}",id,anchors->points.size());
+                if (semantic_only_) {
+                    pending_[id].semantics=grid;
+                } else {
+                    anchors->points=occupancyAnchors(*grid,sensor_height_);
+                    LOG_INFO_FMT("[GaussianMap] frame={} occupancy_anchors={}",id,anchors->points.size());
+                }
                 pending_[id].cloud=std::move(anchors);
             }
         } else if (auto cloud=std::dynamic_pointer_cast<core::PointCloudPacket>(data)) {
@@ -280,7 +296,7 @@ public:
                             if (!cameras_->loadFrame(cloud->frame_id,batch->cameras,batch->rgb,images.get()))
                                 throw std::runtime_error("missing camera images");
                             std::future<Points> colors;
-                            if (version_>=58) colors=std::async(std::launch::async,[this,cloud,batch] {
+                            if (version_>=58 && !native_context_) colors=std::async(std::launch::async,[this,cloud,batch] {
                                 return colorCloud(cloud->points,batch->cameras,options_.radius);
                             });
                             batch->depth=estimate(batch->cameras,*cloud);
@@ -332,7 +348,7 @@ public:
         std::vector<core::CameraColorObservation> cameras;
         const auto& slot = frame.cloud->replay;
         const auto images = slot ? std::atomic_load(&slot->images) : nullptr;
-        if (!worker_depth_ && !cameras_->loadFrame(id,cameras,buffers_[slot_],images.get())) {
+        if (cameras_ && !worker_depth_ && !cameras_->loadFrame(id,cameras,buffers_[slot_],images.get())) {
             LOG_WARN_FMT("[GaussianMap] No cameras for frame {}",id);
             return;
         }
@@ -437,9 +453,12 @@ private:
         const auto id=frame.cloud->frame_id;
         const auto& pose=*frame.pose;
         Points local=!engine_path_.empty() ? std::move(result.supplement) : loadSupplement(supplement_,id,options_.radius);
-        auto raw=colors ? std::move(*colors) : colorCloud(frame.cloud->points,cameras,options_.radius);
+        auto raw=native_context_ ? Points{} : semantic_only_ ? occupancySurface(*frame.semantics) :
+                 colors ? std::move(*colors) : colorCloud(frame.cloud->points,cameras,options_.radius);
         const auto extra=local.size();
-        local.insert(local.end(),raw.begin(),raw.end());
+        const auto raw_count=raw.size();
+        if (semantic_only_) local=std::move(raw);
+        else local.insert(local.end(),raw.begin(),raw.end());
         if (textured_) {
             local.erase(std::remove_if(local.begin(),local.end(),[this](const Splat& p) {
                 return isVehicleReturn(p.x,p.y,p.z,sensor_height_);
@@ -524,6 +543,12 @@ private:
                 output.close();
             }
             road_.update(*surfaces,pose.transform,cameras,id,road_history_);
+            if (native_context_) {
+                // RVGS owns both static and instance geometry. Retain only the
+                // calibrated road, camera rays, images and ego lighting.
+                views_.update(*surfaces,pose,cameras,true);
+                return surfaces;
+            }
             const auto mesh_end=Clock::now();
             // Dense predictions only read grids, plane and road. Instance
             // fitting and the atlas own occluders and full-resolution pixels.
@@ -596,6 +621,14 @@ private:
             }
             return surfaces;
         };
+        if (native_context_) {
+            out->native_context_only=true;
+            out->points=std::make_shared<Points>();
+            out->surfaces=buildMesh();
+            LOG_INFO_FMT("[NativeContext] frame={} cameras={} build_ms={:.2f}",id,cameras.size(),
+                         std::chrono::duration<double,std::milli>(Clock::now()-started).count());
+            return out;
+        }
         std::future<std::shared_ptr<CameraSurfaces>> mesh;
         if (textured_) {
             if (period_!=Clock::duration::zero()) mesh=std::async(std::launch::async,buildMesh);
@@ -604,7 +637,7 @@ private:
         out->points=std::make_shared<Points>(map_.update(local,pose,boxes));
         if (mesh.valid()) out->surfaces=mesh.get();
         LOG_INFO_FMT("[GaussianMap] frame={} cameras={} raw={} depth={} boxes={} points={}",
-                     id,cameras.size(),raw.size(),extra,boxes.size(),out->points->size());
+                     id,cameras.size(),raw_count,extra,boxes.size(),out->points->size());
         if (!ply_path_.empty() && id==ply_frame_ && !writePly(ply_path_,*out->points))
             LOG_ERROR_FMT("[GaussianMap] Cannot write {}",ply_path_);
         if (period_!=Clock::duration::zero())
@@ -614,7 +647,7 @@ private:
         return out;
     }
 
-    bool input_paced_=false;
+    bool input_paced_=false, semantic_only_=false, native_context_=false;
     Clock::duration period_{};
     Clock::time_point next_{};
     MapOptions options_;

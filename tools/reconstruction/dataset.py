@@ -64,7 +64,7 @@ def static_scan(world, boxes):
     return world[keep], np.array(corners).reshape(-1, 8, 3)
 
 
-def observations(scene, scale, limit, stride, held_only=False, actors_only=False):
+def observations(scene, scale, limit, stride, held_only=False, actors_only=False, *, exclude_repeats=False):
     if actors_only and not held_only:
         raise ValueError("Actor masks are for held-out evaluation only")
     frames = json.loads((scene/'cameras.json').read_text())['frames'][:limit]
@@ -72,6 +72,9 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
     poses = np.loadtxt(scene/'poses.csv', ndmin=2)
     if len(frames) < stride or len(boxes) < len(frames) or len(poses) < len(frames):
         raise ValueError('Insufficient frames, poses or moving masks')
+    excluded = set()
+    if exclude_repeats:
+        excluded = {(c['name'], c['timestamp']) for f in frames[stride-1::stride] for c in f['cameras']}
     train, test, samples = [], [], []
     width, height = 1600//scale, 900//scale
     flags = {1: cv2.IMREAD_COLOR, 2: cv2.IMREAD_REDUCED_COLOR_2, 4: cv2.IMREAD_REDUCED_COLOR_4}
@@ -91,6 +94,8 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
         else:
             xyz, corners = static_scan(world, boxes[index])
         for cam in frame['cameras']:
+            if not held and excluded and (cam['name'], cam['timestamp']) in excluded:
+                continue
             k, view = camera_matrices(cam, pose, 1/scale)
             image = cv2.imread(str(scene/cam['image']), flags[scale])
             if image is None or image.shape[:2] != (height, width):
@@ -113,6 +118,8 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
             if not held:
                 samples.append(np.column_stack((xyz[ids[good]], image[y[good], x[good], ::-1]/255)).astype('f'))
             (test if held else train).append((k, view, image[:, :, ::-1].copy(), mask, depth))
+    if not held_only and not train:
+        raise ValueError('No training exposures remain outside the holdout')
     return (None if held_only else np.concatenate(samples)), train, test
 
 

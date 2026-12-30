@@ -190,6 +190,8 @@ public:
                 }
             }
         } else if (auto packet = std::dynamic_pointer_cast<GaussianPacket>(data)) {
+            if (packet->native_context_only && (!initial_.native_scene || initial_.background!=Camera::Background::Distant))
+                throw std::invalid_argument("native_context_only requires an RVGS scene with distant background");
             if (!gaussian_ || !packet->points) {
                 LOG_ERROR_FMT("[FreeView] Gaussian map requires view3d_renderer=gaussian");
                 return;
@@ -386,7 +388,9 @@ private:
                             if (native) target=std::min(target,newest.sample_time+
                                 std::clamp<Clock::duration>(tick-newest.queued,Clock::duration::zero(),std::chrono::milliseconds(85)));
                             scene=sampleScene(frames_,target,between);
-                            if (adaptive_) {
+                            if (adaptive_ || ctrl.camera.gaussian_refine) {
+                                // Short acquisition gaps can outlast a fixed playback delay.
+                                // Use the same bounded camera motion as adaptive playback.
                                 const auto latest=frames_.back()->sample_time;
                                 keep_ticking=native ? tick-newest.queued<std::chrono::milliseconds(74)
                                     : target<latest+std::chrono::milliseconds(60);

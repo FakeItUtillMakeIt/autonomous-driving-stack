@@ -1,4 +1,5 @@
 """Optional PyTorch/gsplat tests. The geometry tests run on CPU."""
+import json
 import struct
 import sys
 import tempfile
@@ -12,8 +13,11 @@ try:
     import torch
 
     from tools.reconstruction.compare_quality import paired
+    from tools.reconstruction.dataset import observations
     from tools.reconstruction.export_native import export
-    from tools.reconstruction.quality import Capture, corrected, visible
+    from tools.reconstruction.quality import Capture, Cloud, corrected, visible
+    from tools.reconstruction.refine_actors import Recording
+    from tools.reconstruction.refine_static import frustum, gradient_loss, plane_anchors
     from tools.reconstruction.scene import frame_model
 except ModuleNotFoundError as error:
     if error.name not in ('torch', 'gsplat', 'cv2', 'numpy', 'scipy'):
@@ -24,6 +28,90 @@ except ModuleNotFoundError as error:
 
 
 class Quality(unittest.TestCase):
+    def test_static_exclusions_apply_to_repeated_exposures_and_plane_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scene = Path(tmp)
+            (scene/'pointcloud').mkdir()
+            frames = []
+            poses = []
+            for i in range(2):
+                cams = [dict(name=str(k), timestamp=0 if k == 0 else i, image='stub',
+                             projection=np.eye(3, 4).flatten().tolist()) for k in range(6)]
+                frames.append(dict(frame_id=i, cameras=cams))
+                poses.append([i, *np.eye(3, 4).flatten()])
+                np.array([1, 1, 5, 1], np.float32).tofile(scene/f'pointcloud/{i:06d}.bin')
+            (scene/'cameras.json').write_text(json.dumps(dict(frames=frames)))
+            (scene/'offline_boxes.json').write_text('[[], []]')
+            np.savetxt(scene/'poses.csv', poses)
+            with patch('tools.reconstruction.dataset.cv2.imread', return_value=np.zeros((225, 400, 3), np.uint8)):
+                samples, train, held = observations(scene, 4, 2, 2, exclude_repeats=True)
+            self.assertEqual((len(samples), len(train), len(held)), (5, 5, 6))
+
+    def test_static_plane_rejects_lines_and_distant_surfaces(self):
+        xy = np.mgrid[-3:4, -3:4].reshape(2, -1).T*.08
+        plane = np.column_stack((xy, np.ones(len(xy))))
+        line = np.column_stack((np.arange(-10, 11)*.06, np.full(21, 3), np.ones(21)))
+        xyz = np.array([[0, 0, .95], [0, 3, 1], [0, 0, 2.]])
+        anchors = plane_anchors(xyz, np.vstack((plane, line)))
+        np.testing.assert_allclose(anchors[0, :3]*anchors[0, 3], [0, 0, .05], atol=1e-6)
+        np.testing.assert_array_equal(anchors[1:], 0)
+
+    def test_static_loss_ignores_mask_boundaries_and_constant_offsets(self):
+        residual = torch.ones(5, 5, 3)
+        residual[:, 2] = 0
+        mask = torch.ones(5, 5)
+        self.assertGreater(float(gradient_loss(residual, mask)), 0.)
+        mask[:, 2] = 0
+        self.assertEqual(float(gradient_loss(residual, mask)), 0.)
+        self.assertEqual(float(gradient_loss(residual, mask*0)), 0.)
+
+    def test_static_frustum_culls_behind_and_outside(self):
+        xyz = torch.tensor([[1., 1., 5.], [0., 0., -1.], [0., 0., 70.], [80., 1., 1.]])
+        indices = frustum(xyz, torch.eye(3), torch.eye(4), 20, 20)
+        self.assertEqual(indices.tolist(), [0])
+
+    @patch('tools.reconstruction.quality.gpu', lambda a: torch.as_tensor(a, dtype=torch.float32))
+    def test_actor_split_and_save_preserve_background_and_track_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, dest = Path(tmp)/'old.rvgs', Path(tmp)/'new.rvgs'
+            ids = [0, 1, 1, 1, 1, 1, 2]
+            poses = np.arange(15, dtype='<f4')
+            geom = np.arange(70, dtype='<f4').reshape(7, 10)
+            sh = np.arange(84, dtype='<f4').reshape(7, 4, 3)
+            source.write_bytes(struct.pack('<8s4IQ7I', b'RVGS0001', 7, 1, 3, 4, 123, *ids) +
+                               poses.tobytes()+geom.tobytes()+sh.tobytes())
+            model = Recording(source)
+            data = torch.zeros(7, 23)
+            data[:, 3] = 1
+            data[:, 7:10] = np.log(.1)
+            cloud = Cloud(data, torch.zeros(7, 6), torch.tensor(ids))
+            cloud.count[1] = 4
+            cloud.importance[1] = 1
+            self.assertEqual(model.densify(cloud), 1)
+            self.assertEqual(model.save(dest, cloud), 2)
+            saved = Recording(dest)
+            np.testing.assert_array_equal(saved.times, [123])
+            np.testing.assert_array_equal(saved.poses.flatten(), poses)
+            np.testing.assert_array_equal(saved.ids, [0, 1, 1, 1, 1, 1, 1, 2])
+            np.testing.assert_array_equal(saved.geom[[0, -1]], geom[[0, -1]])
+            np.testing.assert_array_equal(saved.sh[[0, -1]], sh[[0, -1]])
+            np.testing.assert_allclose(saved.geom[[1, 6], 2], [-.045, .045])
+            with self.assertRaises(FileExistsError):
+                model.save(dest, cloud)
+            cloud.count[0] = 1
+            with self.assertRaises(ValueError):
+                model.save(Path(tmp)/'invalid.rvgs', cloud)
+            with self.assertRaises(ValueError):
+                model.save(Path(tmp)/'mixed.rvgs', cloud, static=True)
+            cloud.count[1:] = 0
+            actor_geom = model.geom[1:].copy()
+            actor_sh = model.sh[1:].copy()
+            static_path = Path(tmp)/'static.rvgs'
+            self.assertEqual(model.save(static_path, cloud, static=True), 1)
+            static = Recording(static_path)
+            np.testing.assert_array_equal(static.geom[1:], actor_geom)
+            np.testing.assert_array_equal(static.sh[1:], actor_sh)
+
     def test_native_scene_export_preserves_rotation_and_ids(self):
         model = {'xyz': torch.tensor([[1., 2., 3.]]), 'ids': torch.tensor([0]), 'timestamps_ns': [111],
                  'replay': torch.tensor([[[0., 0., 0., 1., 0.]]]), 'quat': torch.tensor([[1., 0., 0., 1.]]),

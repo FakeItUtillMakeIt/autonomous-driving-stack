@@ -25,6 +25,14 @@ Camera::Camera(const nlohmann::json& j) {
     if (!scene.empty() && (!neural_layers.empty() || j.value("view3d_device","auto")=="cpu" ||
                            j.value("view3d_renderer","raycast")!="gaussian"))
         throw std::invalid_argument("native scene requires CUDA Gaussian rendering without precomputed layers");
+    if (j.contains("view3d_gaussian_quality") && !j.at("view3d_gaussian_quality").is_number_integer())
+        throw std::invalid_argument("view3d_gaussian_quality expects an integer");
+    gaussian_quality=j.value("view3d_gaussian_quality",73);
+    if (gaussian_quality<73 || gaussian_quality>79)
+        throw std::invalid_argument("view3d_gaussian_quality expects 73..79");
+    gaussian_refine=j.value("view3d_gaussian_refine",false) || j.contains("view3d_gaussian_quality");
+    if (gaussian_refine && (scene.empty() || background!=Background::Distant))
+        throw std::invalid_argument("Gaussian refinement requires an RVGS scene with distant background");
     virtual_view=j.value("view3d_virtual",false);
     if (virtual_view && (!camera_dump.empty() || !neural_layers.empty()))
         throw std::invalid_argument("virtual mode cannot export or composite neural layers");
@@ -35,7 +43,7 @@ Camera::Camera(const nlohmann::json& j) {
     if (j.value("view3d_perception",false)) layers=Layers::All;
     if (j.value("view3d_path_only",false)) layers=Layers::Path;
     vehicle=VehicleAsset::load(j.value("view3d_vehicle_asset",std::string{}));
-    taa=j.value("view3d_taa",false);
+    taa=j.value("view3d_taa",gaussian_quality>=78);
     show_inset=j.value("view3d_show_inset",true);
     ego_vehicle = j.value("view3d_ego_vehicle",false);
     lens.width = j.value("render3d_width", 960);
@@ -94,8 +102,12 @@ void Camera::key(int k) {
     const float d = distance * .06f;
     switch (k) {
         case 'v': virtual_view=!virtual_view; break;
-        case 'p': layers=layers==Layers::All ? Layers::Path :
-                         layers==Layers::Path ? Layers::Off : Layers::All; break;
+        case 'p': {
+            auto& active=virtual_view ? virtual_layers : layers;
+            active=active==Layers::All ? Layers::Path :
+                   active==Layers::Path ? Layers::Off : Layers::All;
+            break;
+        }
         case 'w': move(d,0,0); break;
         case 's': move(-d,0,0); break;
         case 'a': move(0,-d,0); break;

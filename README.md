@@ -16,6 +16,14 @@
 
 [V7.2 原生高斯场景渲染](docs/visualization/native_v72.md)复用混合训练模型，在 FreeView 中直接加载 RVGS 场景，支持自由视角、绕车回放和独立渲染。
 
+[V7.3 实时高斯渲染增强](docs/visualization/refined_v73.md)复用已重建的 RVGS，按深度和可见性融合路面纹理，并在显示时钟上插值运动实例。通过 `--gaussian-refine` 启用。原有纯视觉、纯占用和 V7.2 配置保持可用。
+
+[V7.4 至 V7.7 实景渲染与车辆重建](docs/visualization/quality_v77.md)依次增加六相机纹理重投影、车辆独立拟合与运动补偿、天空和远景分层及曝光校准、自适应高斯筛选和抗锯齿。用 `--gaussian-quality 77` 开启全部显示增强。车辆拟合在回放前单独执行。
+
+[V7.8 与 V7.9 时序稳定和立面纹理](docs/visualization/quality_v79.md)复用已有 RVGS，按深度对齐静态观测，保留当前帧细节。通过 `--gaussian-quality 79` 启用，支持与 V7.7 逐帧对照。
+
+[V8.0 静态高斯几何与纹理拟合](docs/visualization/static_v80.md)使用激光局部平面和相机图像梯度优化已有 RVGS 的静态层，保留动态实例。C++ 继续使用 V7.9 渲染器，切换模型文件即可对照。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。
@@ -80,7 +88,7 @@ FlashOCC 双引擎、两档在线深度引擎及各自的 ONNX 随 Git LFS 分�
 | 查看检测框和轨迹图 | `full` | [SSC-RS 与 A*](config/planning/pipeline_sscrs_astar.json) | 自带点云 |
 | 接收实时点云 | `full` | [默认 UDP 管线](config/integrated/pipeline.json) | UDP 2368 端口的原始 XYZI 点云包 |
 | 体验自由视角 | `offline-view` 或 `full` | [高斯地图](config/visualization/pipeline_gaussian_view.json) | nuScenes 点云、六路图像、标定和位姿 |
-| 纯视觉占用与规划 | `full` | [仅规划](config/planning/pipeline_vision_planning.json) · [规划与高斯显示](config/integrated/pipeline_vision_gaussian_planning.json) | 六相机图像和标定、FlashOCC 双引擎。显示另需位姿和深度引擎 |
+| 纯视觉占用与规划 | `full` | [仅规划](config/planning/pipeline_vision_planning.json) · [占用显示](config/integrated/pipeline_vision_occupancy_planning.json) · [高斯显示](config/integrated/pipeline_vision_gaussian_planning.json) | 六相机图像和标定、FlashOCC 双引擎。显示需要位姿，高斯实景另需深度引擎 |
 | 激光与视觉融合占用 | `full` | [基础融合](config/integrated/pipeline_fusion_gaussian_planning.json) · [加入 SSC-RS](config/integrated/pipeline_fusion_sscrs_gaussian_planning.json) | nuScenes 六相机、点云、位姿、FlashOCC 双引擎和深度引擎，后者另需 SSC-RS |
 | 动态避障与速度规划 | `full` | [动态规划](config/integrated/pipeline_dynamic_planning.json) | 与 SSC-RS 融合共用场景、位姿和模型 |
 | 检测与占用联合规划 | `full` | [轻量版](config/integrated/pipeline_dynamic_detection_fast.json) · [完整版](config/integrated/pipeline_dynamic_detection.json) | 基础融合加 PointPillars，完整版另需 SSC-RS |
@@ -375,6 +383,14 @@ python3 tools/nuscenes/prepare_nuscenes_mini.py --camera-only --scene scene-0103
 ```
 
 [仅规划配置](config/planning/pipeline_vision_planning.json)由相机帧直接触发 FlashOCC。A* 设置 `costmap_only=true`，逐帧根据占用代价地图规划，在日志中输出路径点数和可行性。运行时无需 `poses.csv`、深度引擎、激光点云或目标框。此示例没有在线目标跟踪，未接入控制器。
+
+[实时占用显示](config/integrated/pipeline_vision_occupancy_planning.json)使用同一批六路回放图像在线推理 FlashOCC。显示端读取 `poses.csv`，直接绘制占用、跟踪框、速度和规划路径，不加载相机纹理或深度引擎。默认显示地面占用，按 `V` 切换三维占用表面，按 `P` 切换当前视图的叠加图层。建图和渲染的目标频率分别为 10 Hz 和 30 Hz。
+
+```bash
+(cd build && ./lidar_app --config ../config/integrated/pipeline_vision_occupancy_planning.json --interactive)
+```
+
+去掉 `--interactive` 可录制到 `output/vision/occupancy_planning.mp4`。
 
 [高斯显示配置](config/integrated/pipeline_vision_gaussian_planning.json)另外使用 294 档[在线深度引擎](docs/visualization/free_view.md#在线深度估计)，根据 FlashOCC 预测表面估计单目深度的米制尺度。建图使用相机曝光时刻的外部位姿 `poses.csv`，尚未实现视觉里程计。可视化深度误差不会写入 A* 代价地图。
 

@@ -35,6 +35,7 @@ cd build
 | `pipeline_gaussian_replay.json` | 六相机纹理、可选深度补点、nuScenes 标注轨迹、2 倍超采样 | `tracks.mp4` 和 `frame20.ply` |
 | `pipeline_gaussian_realtime.json` | 深度缓存或 LiDAR 插值、10 Hz 建图、30 Hz 独立渲染 | `realtime.mp4` |
 | `pipeline_gaussian_online.json` | 六路在线 TensorRT 深度估计、10 Hz 建图、30 Hz 独立渲染 | `online.mp4` |
+| `pipeline_vision_occupancy_planning.json` | 六相机驱动，FlashOCC 实时占用、目标跟踪与 A*，无图像纹理 | `../vision/occupancy_planning.mp4` |
 | `pipeline_vision_gaussian_planning.json` | 六相机驱动，FlashOCC 占用代价地图、A*、占用表面辅助深度与高斯建图 | `../vision/planning.mp4` |
 | `pipeline_gaussian_planning.json` | 在线深度、在线 FlashOCC 占用、共享目标轨迹、逐帧 A* 规划与三维叠加 | `planning.mp4` |
 
@@ -77,9 +78,11 @@ cd build
 
 ## 纯视觉规划与高斯显示
 
-按 [README](../../README.md#纯视觉占用与规划) 准备纯视觉场景。相机帧携带图像路径、标定和时间戳，直接进入 FlashOCC。两个纯视觉配置都仅使用同帧占用代价地图触发 A*，不读取目标标注。高斯显示配置从当前帧的语义占用提取紫色跟踪框。
+按 [README](../../README.md#纯视觉占用与规划) 准备纯视觉场景。相机帧携带图像路径、标定和时间戳，直接进入 FlashOCC。纯视觉配置仅使用同帧占用代价地图触发 A*，不读取目标标注。两种显示配置都从当前帧的语义占用提取紫色跟踪框。
 
-`geometry_source=occupancy` 时，建图节点提取朝向车体的可见占用表面，按参考点高度细化近处路面，用中距离表面点拟合单目深度。若拟合得到负斜率，会尝试只估计尺度，日志中的 `scale_only` 记录使用此方法的相机数。支持点不足时，显示分支使用预测表面插值。占用网格分辨率为 0.4 米，车体边缘、遮挡区和运动目标可能出现拉伸或残影。
+占用显示使用 `geometry_source=occupancy` 和 `semantic_only=true`，直接按类别给当前帧的占用表面着色。建图节点跳过图像投影和深度估计。默认的地面视图用颜色表示道路、障碍物和未知区域，按 `V` 查看三维占用表面。两种视图都可以按 `P` 在完整叠加、仅路径和关闭叠加之间切换。
+
+高斯实景显示只设置 `geometry_source=occupancy`，建图节点提取朝向车体的可见占用表面，按参考点高度细化近处路面，用中距离表面点拟合单目深度。若拟合得到负斜率，会尝试只估计尺度，日志中的 `scale_only` 记录使用此方法的相机数。支持点不足时，显示分支使用预测表面插值。占用网格分辨率为 0.4 米，车体边缘、遮挡区和运动目标可能出现拉伸或残影。
 
 独立渲染仍按 10 Hz 建图、30 Hz 显示调度。跨帧融合使用数据集外部位姿。传感器数据来自文件，运行时不读取激光点云。
 

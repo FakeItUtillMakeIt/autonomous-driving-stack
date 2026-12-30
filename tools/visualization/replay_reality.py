@@ -38,12 +38,20 @@ def main():
     source.add_argument("--gaussian-scene", type=Path, help="Native V7.2 RVGS scene for this recording")
     parser.add_argument("--gaussian-background", choices=("distant", "black", "online"),
                         help="Fill unobserved regions with distant camera rays (default), black or online RGB")
+    parser.add_argument("--gaussian-refine", action="store_true",
+                        help="Blend depth-verified road observations and interpolate RVGS instance poses")
+    parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
+                        help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
     parser.add_argument("--temporal-covariance", action="store_true")
     parser.add_argument("--interactive", action="store_true", help="Open the native viewer, V toggles virtual view")
     parser.add_argument("--virtual", action="store_true")
     args = parser.parse_args()
+    if args.gaussian_quality is not None:
+        args.gaussian_refine=True
+    if args.gaussian_refine and (not args.gaussian_scene or args.gaussian_background not in (None, "distant")):
+        parser.error("--gaussian-refine requires --gaussian-scene and the distant background")
     if args.gaussian_background and not args.gaussian_scene:
         parser.error("--gaussian-background requires --gaussian-scene")
     if args.gaussian_scene and (args.version < 58 or args.capture or args.capture_scene or args.capture_images
@@ -159,6 +167,19 @@ def main():
         v.update(view3d_gaussian_scene=str(args.gaussian_scene.resolve()),
                  view3d_gaussian_background=args.gaussian_background or "distant", view3d_device="cuda",
                  view3d_environment_height=0)
+    if args.gaussian_refine:
+        v["view3d_gaussian_refine"]=True
+        if args.gaussian_quality is not None:
+            v["view3d_gaussian_quality"]=args.gaussian_quality
+        m["road_history_frames"]=36
+        if not args.matched:
+            # Leave room for the adjacent capture even when the producer is faster
+            # than the display clock for a few consecutive frames.
+            v.update(view3d_delay_ms=190,view3d_adaptive_delay=False,view3d_history=4)
+        if args.fast:
+            m["native_context_only"]=True
+            for key in ("gaussian_network", "dense_splat_budget", "dense_keyframes", "vehicle_texture_frames"):
+                m.pop(key, None)
     if args.azimuth is not None:
         v["view3d_azimuth"]=args.azimuth
     if args.orbit_dps is not None:
@@ -173,7 +194,11 @@ def main():
     if "[error]" in text or not (dest/"view.mp4").stat().st_size:
         raise RuntimeError("Inspect "+str(dest/"run.log"))
     inferred=re.findall(r"\[GaussianHead\] frame=(\d+) predicted=(\d+)",text)
-    if version>=20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
+    if m.get("native_context_only"):
+        contexts=re.findall(r"\[NativeContext\] frame=(\d+) cameras=6",text)
+        if len(contexts)!=len(frames) or inferred:
+            raise RuntimeError("Incomplete RVGS context or unexpected online decoder. Inspect "+str(dest/"run.log"))
+    elif version>=20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
         raise RuntimeError("Missing Gaussian predictions. Inspect "+str(dest/"run.log"))
     for line in text.splitlines():
         if "[FreeView] maps=" in line:

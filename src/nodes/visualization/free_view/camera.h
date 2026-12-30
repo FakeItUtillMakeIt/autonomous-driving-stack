@@ -17,13 +17,14 @@ struct Camera {
     float distance = 16, azimuth = 180, elevation = 35;
     float speed = 36;
     int supersample = 1, environment_height=0;
-    Layers layers=Layers::Off;
+    Layers layers=Layers::Off, virtual_layers=Layers::All;
     bool ego_vehicle = false, show_inset = true, taa = false;
     std::string camera_dump, neural_layers;
     std::shared_ptr<NativeScene> native_scene;
     enum class Background { Online, Distant, Black };
     Background background=Background::Distant;
-    bool virtual_view=false;
+    bool virtual_view=false, gaussian_refine=false;
+    int gaussian_quality=73;
     bool follow = true, rotating = false;
 
     explicit Camera(const nlohmann::json& params);

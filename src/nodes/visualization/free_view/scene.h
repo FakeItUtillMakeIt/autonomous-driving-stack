@@ -2,11 +2,13 @@
 
 #include "camera.h"
 #include "navigation_overlay.h"
+#include <array>
 #include <memory>
 #include "nodes/visualization/gaussian/gaussian_packet.h"
 
 namespace lidar_core::nodes::view {
 
+std::array<float,6> nativeExposure(const CameraSurfaces& s);
 Points occupancySurface(const core::OccupancyPacket& grid);
 std::shared_ptr<const Points> surfacePoints(const core::TemporalOccupancySnapshot& s);
 

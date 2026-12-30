@@ -18,6 +18,12 @@
 
 [V7.3 实时高斯渲染增强](docs/visualization/refined_v73.md)复用已重建的 RVGS，按深度和可见性融合路面纹理，并在显示时钟上插值运动实例。通过 `--gaussian-refine` 启用。原有纯视觉、纯占用和 V7.2 配置保持可用。
 
+[V7.4 至 V7.7 实景渲染与车辆重建](docs/visualization/quality_v77.md)依次增加六相机纹理重投影、车辆独立拟合与运动补偿、天空和远景分层及曝光校准、自适应高斯筛选和抗锯齿。用 `--gaussian-quality 77` 开启全部显示增强。车辆拟合在回放前单独执行。
+
+[V7.8 与 V7.9 时序稳定和立面纹理](docs/visualization/quality_v79.md)复用已有 RVGS，按深度对齐静态观测，保留当前帧细节。通过 `--gaussian-quality 79` 启用，支持与 V7.7 逐帧对照。
+
+[V8.0 静态高斯几何与纹理拟合](docs/visualization/static_v80.md)使用激光局部平面和相机图像梯度优化已有 RVGS 的静态层，保留动态实例。C++ 继续使用 V7.9 渲染器，切换模型文件即可对照。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

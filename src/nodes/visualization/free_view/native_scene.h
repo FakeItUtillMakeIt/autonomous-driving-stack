@@ -4,8 +4,21 @@
 
 namespace lidar_core::nodes::view {
 
+struct NativeCamera {
+    float rays[9]{}, eye[3]{}, gain=1;
+    const unsigned char* bgr=nullptr;
+    const GridVertex* grid=nullptr;
+};
+
 struct NativeRefinement {
     int64_t motion_ns=0;
+    int quality=73;
+    bool temporal=false,reset=false;
+    int pose_source=0;
+    uint64_t upload_id=0;
+    int cameras=0, grid_width=0, grid_height=0;
+    float ground_height=0;
+    NativeCamera views[6]{};
     // Homography from normalized image rays to (road texel u, v, 1) / camera Z.
     float inverse[9]{};
     const unsigned char* road=nullptr; // packed BGR + validity, host memory

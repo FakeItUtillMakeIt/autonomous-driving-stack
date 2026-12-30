@@ -10,13 +10,29 @@ import torch
 
 if __package__:
     from .dataset import camera_matrices, observations
-    from .scene import evaluate_view, frame_model, render
+    from .scene import evaluate_view, frame_model, gpu, render
+    from .quality import unpack
+    from .refine_actors import Recording
 else:
     from dataset import camera_matrices, observations
-    from scene import evaluate_view, frame_model, render
+    from scene import evaluate_view, frame_model, gpu, render
+    from quality import unpack
+    from refine_actors import Recording
 
 
 def load(path, timestamps, stride):
+    if path.suffix == '.rvgs':
+        model = Recording(path)
+        if model.times.tolist() != timestamps:
+            raise ValueError('Capture timestamps differ')
+        # RVGS0001 has no holdout field. Check the fit report when present.
+        report = path.parent/'metrics.json'
+        if report.is_file() and json.loads(report.read_text()).get('holdout', stride) != stride:
+            raise ValueError('Different holdout partitions')
+        cloud = model.cloud()
+        params = unpack(cloud.data)
+        params.update(ids=cloud.ids, replay=gpu(model.poses), label=f'RVGS / {path.stem}')
+        return params
     params = torch.load(path, map_location='cuda', weights_only=True)
     if params['timestamps_ns'] != timestamps:
         raise ValueError('Capture timestamps differ')
@@ -112,7 +128,8 @@ def main():
     parser.add_argument('--scales', type=int, nargs='+', choices=(1, 2, 4), default=[4, 2, 1])
     parser.add_argument('--detail-frame', type=int, help='Also save 1:1 held-out crops next to the report')
     parser.add_argument('--actors', action='store_true', help='Also score moving LiDAR returns at each scale')
-    parser.add_argument('--holdout', type=int, default=10)
+    parser.add_argument('--holdout', type=int, default=10,
+                        help='Match the original split. RVGS files alone lack training split metadata.')
     args = parser.parse_args()
     if args.holdout < 2 or args.output.suffix != '.json' or args.output.exists():
         parser.error('Choose a holdout interval >=2 and a new .json output')

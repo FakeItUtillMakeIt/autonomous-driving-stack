@@ -42,6 +42,38 @@ TEST(FreeView, NativeSceneRejectsConflictingInputs) {
     EXPECT_THROW((void)Camera(config),std::invalid_argument);
 }
 
+TEST(FreeView, NativeQualityRejectsInvalidStagesAndMissingScene) {
+    for (auto level:{72,74,78,80})
+        EXPECT_THROW((void)Camera(nlohmann::json{{"view3d_gaussian_quality",level}}),std::invalid_argument);
+    EXPECT_THROW((void)Camera(nlohmann::json{{"view3d_gaussian_quality",76.5}}),std::invalid_argument);
+}
+
+TEST(FreeView, NativeExposureUsesOnlySharedStaticDepth) {
+    CameraSurfaces s;
+    s.width=s.height=35;
+    s.grids.resize(2);
+    s.sky.resize(2);
+    for (int k=0;k<2;++k) {
+        s.sky[k].rays=cv::Matx33f::eye();
+        s.grids[k].resize(s.width*s.height);
+        for (int y=0;y<s.height;++y) for (int x=0;x<s.width;++x) {
+            auto& p=s.grids[k][y*s.width+x];
+            p.world={40.f*x+10,40.f*y+10,10};
+            p.camera_z=10;
+            p.kind=SurfaceVertex::Structure;
+            p.bgr=cv::Vec3b::all(k ? 130 : 85);
+        }
+    }
+    const auto gains=nativeExposure(s);
+    EXPECT_GT(gains[0],1);
+    EXPECT_LT(gains[1],1);
+    EXPECT_NEAR(gains[0]*gains[1],1,1.e-5);
+    for (auto& p:s.grids[1]) p.camera_z=8;
+    EXPECT_FLOAT_EQ(nativeExposure(s)[0],1);
+    for (auto& p:s.grids[1]) {p.camera_z=10; p.kind=SurfaceVertex::Traffic;}
+    EXPECT_FLOAT_EQ(nativeExposure(s)[0],1);
+}
+
 TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     if (!cudaAvailable()) GTEST_SKIP();
     const auto path=std::filesystem::temp_directory_path()/"test-free-view-native.rvgs";
@@ -108,6 +140,46 @@ TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     refine(0);
     EXPECT_EQ(image(16,17)[1],0);
     EXPECT_NEAR(image(16,17)[2],204,1);
+    // The same ray sees blue static geometry in frame 1 and a red actor in frame 0.
+    ref={};
+    ref.quality=74;
+    ref.grid_width=ref.grid_height=40;
+    ref.cameras=1;
+    ref.ground_height=3;
+    std::vector<GridVertex> cells(1600);
+    cv::Mat3b photo(160,160,cv::Vec3b(230,44,25));
+    auto& c=ref.views[0];
+    c.grid=cells.data(); c.bgr=photo.data;
+    c.rays[0]=c.rays[4]=50;
+    c.rays[2]=c.rays[5]=80;
+    c.rays[8]=1;
+    for (auto& p:cells) {p.camera_z=8; p.pad=SurfaceVertex::Structure;}
+    refine(1);
+    EXPECT_GT(image(16,17)[1],15);
+    EXPECT_NEAR(depth(16,17),8,.001);
+    for (auto& p:cells) p.camera_z=3;
+    refine(1);
+    EXPECT_EQ(image(16,17)[1],0);
+    for (auto& p:cells) {p.camera_z=(4*.8f+8*.18f)/.98f; p.pad=SurfaceVertex::Traffic;}
+    photo.setTo(cv::Scalar(45,45,204));
+    refine(0);
+    EXPECT_EQ(image(16,17)[1],0);
+    ref.quality=75;
+    refine(0);
+    EXPECT_GT(image(16,17)[1],10);
+    ref.quality=76;
+    for (auto& p:cells) {p.camera_z=0; p.pad=SurfaceVertex::Sky;}
+    photo.setTo(cv::Scalar(151,160,180));
+    refine(1);
+    EXPECT_EQ(image(0,0),cv::Vec3b(151,160,180));
+    EXPECT_GT(depth(0,0),1.e20f);
+    ref.quality=77;
+    refine(1);
+    EXPECT_GT(residual(16,17),26);
+    EXPECT_NEAR(depth(16,17),8,.001);
+    ref.cameras=7;
+    EXPECT_THROW(refine(1),std::runtime_error);
+
     m.eye[0]=100;
     image.setTo(cv::Scalar(11,22,33));
     depth.setTo(12);
@@ -117,6 +189,85 @@ TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     draw(0,111);
     EXPECT_EQ(cv::countNonZero(image.reshape(1)),0);
     EXPECT_GT(depth(16,17),1.e20f);
+}
+
+TEST(FreeView, NativeHistoryRejectsDiscontinuitiesAndPreservesFacadeDepth) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-history.rvgs";
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(data),sizeof(data)); };
+        out.write("RVGS0001",8);
+        const unsigned header[]={1,4,1,4};
+        const uint64_t times[]={100000000,200000000,300000000,900000000};
+        const unsigned ids[]={0};
+        const float poses[]={0,0,0,1,0, 0,0,0,1,0, 0,0,0,1,0, 0,0,0,1,0};
+        const float geometry[]={0,0,8,16,0,0,16,0,.04,.995};
+        const float sh[12]={};
+        write(header); write(times); write(ids); write(poses); write(geometry); write(sh);
+        ASSERT_TRUE(out.good());
+    }
+    auto renderer=loadNativeScene(path.string());
+    std::filesystem::remove(path);
+    MeshView m{41,41,40,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat3b image(41,41),photo(160,160);
+    cv::Mat1f depth(41,41);
+    NativeRefinement ref;
+    ref.quality=78;
+    ref.cameras=1;
+    ref.grid_width=ref.grid_height=40;
+    ref.ground_height=3;
+    std::vector<GridVertex> grid(1600);
+    for(auto& p:grid) {p.camera_z=8; p.pad=SurfaceVertex::Structure;}
+    auto& c=ref.views[0];
+    c.grid=grid.data(); c.bgr=photo.data;
+    c.rays[0]=c.rays[4]=40;
+    c.rays[2]=c.rays[5]=80;
+    c.rays[8]=1;
+    auto center=[&](int frame) {
+        const auto stamp=frame==3 ? 900000000 : (frame+1)*100000000;
+        renderer->render(m,frame,stamp,image.data,depth.ptr<float>(),false,nullptr,&ref);
+        EXPECT_NEAR(depth(20,20),8,.001);
+        return int(image(20,20)[0]);
+    };
+    photo.setTo(cv::Scalar::all(148));
+    const int bright=center(1);
+    ref.temporal=true;
+    auto dark=[&](int frame) {
+        photo.setTo(cv::Scalar::all(108));
+        const int value=center(frame);
+        photo.setTo(cv::Scalar::all(148));
+        return value;
+    };
+    const int dim=dark(0),mixed=center(1);
+    EXPECT_GT(mixed,dim);
+    EXPECT_LT(mixed,bright);
+    EXPECT_EQ(dark(0),dim); // rewind
+    EXPECT_EQ(center(2),bright); // skipped frame
+    // The display clock may render the same observation more than once.
+    // Its history influence must be smaller than across two observations.
+    const int repeated=dark(2);
+    EXPECT_GT(repeated,dim);
+    EXPECT_LT(repeated-dim,mixed-dim);
+    EXPECT_EQ(center(3),bright); // time gap
+    dark(0);
+    ref.reset=true;
+    EXPECT_EQ(center(1),bright);
+    ref.reset=false;
+    dark(0);
+    ref.pose_source=1;
+    EXPECT_EQ(center(1),bright);
+    ref.temporal=false;
+    // Central local contrast is recovered only within a consistent wall.
+    photo.setTo(cv::Scalar::all(128));
+    photo(80,80)=cv::Vec3b::all(148);
+    const int base=center(0);
+    ref.quality=79;
+    EXPECT_GT(center(0),base);
+    for(auto& p:grid) p.pad=SurfaceVertex::Smooth;
+    EXPECT_EQ(center(0),base);
+    ref.quality=80;
+    EXPECT_THROW(center(0),std::runtime_error);
 }
 
 TEST(FreeView, NativeInstanceUsesAdjacentPosesOnlyWithinRecording) {

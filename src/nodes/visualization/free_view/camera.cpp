@@ -25,7 +25,12 @@ Camera::Camera(const nlohmann::json& j) {
     if (!scene.empty() && (!neural_layers.empty() || j.value("view3d_device","auto")=="cpu" ||
                            j.value("view3d_renderer","raycast")!="gaussian"))
         throw std::invalid_argument("native scene requires CUDA Gaussian rendering without precomputed layers");
-    gaussian_refine=j.value("view3d_gaussian_refine",false);
+    if (j.contains("view3d_gaussian_quality") && !j.at("view3d_gaussian_quality").is_number_integer())
+        throw std::invalid_argument("view3d_gaussian_quality expects an integer");
+    gaussian_quality=j.value("view3d_gaussian_quality",73);
+    if (gaussian_quality<73 || gaussian_quality>79)
+        throw std::invalid_argument("view3d_gaussian_quality expects 73..79");
+    gaussian_refine=j.value("view3d_gaussian_refine",false) || j.contains("view3d_gaussian_quality");
     if (gaussian_refine && (scene.empty() || background!=Background::Distant))
         throw std::invalid_argument("Gaussian refinement requires an RVGS scene with distant background");
     virtual_view=j.value("view3d_virtual",false);
@@ -38,7 +43,7 @@ Camera::Camera(const nlohmann::json& j) {
     if (j.value("view3d_perception",false)) layers=Layers::All;
     if (j.value("view3d_path_only",false)) layers=Layers::Path;
     vehicle=VehicleAsset::load(j.value("view3d_vehicle_asset",std::string{}));
-    taa=j.value("view3d_taa",false);
+    taa=j.value("view3d_taa",gaussian_quality>=78);
     show_inset=j.value("view3d_show_inset",true);
     ego_vehicle = j.value("view3d_ego_vehicle",false);
     lens.width = j.value("render3d_width", 960);

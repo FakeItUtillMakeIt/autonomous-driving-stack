@@ -65,7 +65,12 @@ def validate(config, work_dir, models_only=False):
         for key in required:
             if not params.get(key):
                 raise ValueError(f"missing {name}.{key}")
-        if kind == "free_view_visualizer" and params.get("view3d_gaussian_refine") and (
+        if kind == "free_view_visualizer" and "view3d_gaussian_quality" in params:
+            quality = params["view3d_gaussian_quality"]
+            if type(quality) is not int or not 73 <= quality <= 79:
+                raise ValueError(f"{name} view3d_gaussian_quality expects 73..79")
+        if kind == "free_view_visualizer" and (params.get("view3d_gaussian_refine") or
+                "view3d_gaussian_quality" in params) and (
                 not params.get("view3d_gaussian_scene") or
                 params.get("view3d_gaussian_background", "distant") != "distant"):
             raise ValueError(f"{name} Gaussian refinement requires an RVGS scene with distant background")

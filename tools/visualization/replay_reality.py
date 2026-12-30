@@ -40,12 +40,16 @@ def main():
                         help="Fill unobserved regions with distant camera rays (default), black or online RGB")
     parser.add_argument("--gaussian-refine", action="store_true",
                         help="Blend depth-verified road observations and interpolate RVGS instance poses")
+    parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
+                        help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
     parser.add_argument("--temporal-covariance", action="store_true")
     parser.add_argument("--interactive", action="store_true", help="Open the native viewer, V toggles virtual view")
     parser.add_argument("--virtual", action="store_true")
     args = parser.parse_args()
+    if args.gaussian_quality is not None:
+        args.gaussian_refine=True
     if args.gaussian_refine and (not args.gaussian_scene or args.gaussian_background not in (None, "distant")):
         parser.error("--gaussian-refine requires --gaussian-scene and the distant background")
     if args.gaussian_background and not args.gaussian_scene:
@@ -165,6 +169,8 @@ def main():
                  view3d_environment_height=0)
     if args.gaussian_refine:
         v["view3d_gaussian_refine"]=True
+        if args.gaussian_quality is not None:
+            v["view3d_gaussian_quality"]=args.gaussian_quality
         m["road_history_frames"]=36
         if not args.matched:
             # Leave room for the adjacent capture even when the producer is faster

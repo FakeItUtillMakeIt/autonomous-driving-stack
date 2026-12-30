@@ -24,6 +24,7 @@ struct Camera {
     enum class Background { Online, Distant, Black };
     Background background=Background::Distant;
     bool virtual_view=false, gaussian_refine=false;
+    int gaussian_quality=73;
     bool follow = true, rotating = false;
 
     explicit Camera(const nlohmann::json& params);

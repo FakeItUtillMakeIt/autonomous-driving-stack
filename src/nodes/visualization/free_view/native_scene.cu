@@ -52,29 +52,31 @@ __device__ float3 jacobian(const float* axis,const float* forward,float ratio,fl
     return {p.c*a+p.s*b,p.c*b-p.s*a,(axis[2]-ratio*forward[2])*scale};
 }
 
+__device__ Pose blendPose(Pose p,Pose q,float fraction) {
+    if (p.c*q.c+p.s*q.s>.5f) {
+        p.x+=fraction*(q.x-p.x);
+        p.y+=fraction*(q.y-p.y);
+        p.z+=fraction*(q.z-p.z);
+        p.c+=fraction*(q.c-p.c);
+        p.s+=fraction*(q.s-p.s);
+        const float scale=rsqrtf(p.c*p.c+p.s*p.s);
+        p.c*=scale; p.s*=scale;
+    }
+    return p;
+}
+
+#include "native_texture.cuh"
+
 __global__ void project(MeshView m,int count,const Geometry* geometry,const unsigned* ids,
                         const Pose* poses,const Pose* adjacent,float fraction,
                         const float3* sh,int coeffs,Footprint* screen,
-                        Bounds* bins,uint64_t* counts) {
+                        Bounds* bins,uint64_t* counts,bool adaptive) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count) return;
     counts[i]=0;
     Pose p=poses[ids[i]];
     if(p.c==0 && p.s==0) return;
-    if (adjacent && ids[i]) {
-        const Pose q=adjacent[ids[i]];
-        // Blend unit heading vectors across the yaw wrap. An invisible slot or
-        // an implausible turn must not pull the object towards the origin.
-        if (p.c*q.c+p.s*q.s>.5f) {
-            p.x+=fraction*(q.x-p.x);
-            p.y+=fraction*(q.y-p.y);
-            p.z+=fraction*(q.z-p.z);
-            p.c+=fraction*(q.c-p.c);
-            p.s+=fraction*(q.s-p.s);
-            const float scale=rsqrtf(p.c*p.c+p.s*p.s);
-            p.c*=scale; p.s*=scale;
-        }
-    }
+    if (adjacent && ids[i]) p=blendPose(p,adjacent[ids[i]],fraction);
     const Geometry g=geometry[i];
     const float x=p.x+p.c*g.x-p.s*g.y-m.eye[0], y=p.y+p.s*g.x+p.c*g.y-m.eye[1], z=p.z+g.z-m.eye[2];
     const auto* a=m.axes;
@@ -88,14 +90,24 @@ __global__ void project(MeshView m,int count,const Geometry* geometry,const unsi
     const float xx=bilinear(g,du,du)+.3f,xy=bilinear(g,du,dv),yy=bilinear(g,dv,dv)+.3f;
     const float det=xx*yy-xy*xy;
     if(!(det>0) || !isfinite(det)) return;
-    const float extent=fminf(3.33f,sqrtf(2*logf(255*g.opacity)));
+    float opacity=g.opacity;
+    if (adaptive) {
+        // The training raster already adds a 0.3 px² filter. Compensate for
+        // its enlarged area on subpixel splats, retaining a floor for thin edges.
+        const float area=fmaxf(0,(xx-.3f)*(yy-.3f)-xy*xy);
+        const float coverage=sqrtf(area/det);
+        opacity*=.65f+.35f*coverage;
+        // Drop weak, subpixel contributions before expanding the tile list.
+        if(opacity<(1+2*sat(1-area*4))/255.f) return;
+    }
+    const float extent=fminf(3.33f,sqrtf(2*logf(255*opacity)));
     const float rx=ceilf(extent*sqrtf(xx)),ry=ceilf(extent*sqrtf(yy));
     if(!(u+rx>0 && v+ry>0 && u-rx<m.width && v-ry<m.height)) return;
     const Bounds b={int(fmaxf(0,u-rx)/tile),int(fmaxf(0,v-ry)/tile),
                     int(ceilf(fminf(m.width,u+rx)/tile)),int(ceilf(fminf(m.height,v+ry)/tile))};
     bins[i]=b;
     counts[i]=(b.right-b.left)*(b.bottom-b.top);
-    screen[i]={u,v,d,yy/det,-xy/det,xx/det,g.opacity,color(sh+i*coeffs,coeffs,x,y,z)};
+    screen[i]={u,v,d,yy/det,-xy/det,xx/det,opacity,color(sh+i*coeffs,coeffs,x,y,z)};
 }
 
 // Sorting the combined tile/depth key puts each tile in front-to-back order.
@@ -151,22 +163,23 @@ __device__ uchar3 roadColor(Road road,float x,float y,float depth,uchar3 rgb) {
 }
 
 __global__ void draw(int width,int height,const int2* spans,const unsigned* indices,
-                     Road road,float focal,const unsigned* ids,
+                     Road road,float focal,const unsigned* ids,unsigned* owners,
                      const Footprint* screen,uchar3* pixels,float* depth,bool backdrop,unsigned char* transmittance) {
     constexpr int batch=tile*tile;
     __shared__ Footprint cache[batch];
-    __shared__ unsigned char instance[batch];
+    __shared__ unsigned instance[batch];
     const int x=blockIdx.x*tile+threadIdx.x,y=blockIdx.y*tile+threadIdx.y;
     const int lane=threadIdx.y*tile+threadIdx.x;
     const auto span=spans[blockIdx.y*gridDim.x+blockIdx.x];
     float t=1,r=0,g=0,b=0,z=0,moving=0;
+    unsigned owner=0;
     bool done=x>=width || y>=height;
     for(int base=span.x;base<span.y;base+=batch) {
         if(__syncthreads_count(done)==batch) break;
         if(base+lane<span.y) {
             const auto idx=indices[base+lane];
             cache[lane]=screen[idx];
-            if(road.texels) instance[lane]=ids[idx]!=0;
+            if(road.texels || owners) instance[lane]=ids[idx];
         }
         __syncthreads();
         if(done) continue;
@@ -180,7 +193,10 @@ __global__ void draw(int width,int height,const int2* spans,const unsigned* indi
             const float w=t*alpha;
             if(t-w<1.e-4f) { done=true; break; }
             r+=w*q.rgb.x; g+=w*q.rgb.y; b+=w*q.rgb.z; z+=w*q.z;
-            if (road.texels && instance[k]) moving+=w;
+            if ((road.texels || owners) && instance[k]) {
+                moving+=w;
+                if (w>.01f) owner=owner && owner!=instance[k] ? ~0u : instance[k];
+            }
             t-=w;
         }
     }
@@ -188,6 +204,7 @@ __global__ void draw(int width,int height,const int2* spans,const unsigned* indi
     const int i=y*width+x;
     const uchar3 bg=backdrop ? pixels[i] : make_uchar3(0,0,0);
     pixels[i]={channel(b,t,bg.x),channel(g,t,bg.y),channel(r,t,bg.z)};
+    if(owners) owners[i]=moving<.02f ? 0 : (moving>.78f && owner ? owner : ~0u);
     if(road.texels && t<.15f && moving<.02f)
         pixels[i]=roadColor(road,(x+.5f-width*.5f)/focal,(height*.5f-y-.5f)/focal,z/(1-t),pixels[i]);
     if(transmittance) transmittance[i]=static_cast<unsigned char>(255*t+.5f);
@@ -232,7 +249,16 @@ class Renderer final : public NativeScene {
     Buffer<Bounds> bins;
     Buffer<uint64_t> ends,keys[2];
     Buffer<int2> spans;
-    Buffer<uchar3> pixels;
+    Buffer<uchar3> pixels,detail,restored,stable[2];
+    Buffer<float> staticDepth[2];
+    int previous=-1,previousQuality=0,previousSource=0;
+    uint64_t previousFrame=0;
+    MeshView previousView{};
+    Buffer<unsigned> owners;
+    Buffer<GridVertex> grids;
+    Buffer<uchar3> images;
+    uint64_t uploaded=0;
+    int uploadedWidth=0,uploadedHeight=0,uploadedCount=0;
     Buffer<uchar4> roadTexels;
     Buffer<unsigned char> residual;
     Buffer<float> depth;
@@ -268,6 +294,13 @@ public:
         geometry.read(file,count);
         sh.read(file,count*coeffs);
         screen.reserve(count); bins.reserve(count); ends.reserve(count);
+        // Trigger lazy CUDA module loading before the playback clock starts.
+        cudaFuncAttributes attr{};
+        check(cudaFuncGetAttributes(&attr,project));
+        check(cudaFuncGetAttributes(&attr,texturePass));
+        check(cudaFuncGetAttributes(&attr,detailPass));
+        check(cudaFuncGetAttributes(&attr,stabilize));
+        check(cudaFuncGetAttributes(&attr,recoverDetail));
         check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
     }
     ~Renderer() override { cudaStreamDestroy(stream); }
@@ -283,7 +316,41 @@ public:
         const dim3 grid((m.width+tile-1)/tile,(m.height+tile-1)/tile);
         const size_t n=m.width*m.height,tiles=grid.x*grid.y;
         pixels.reserve(n); depth.reserve(n); spans.reserve(tiles);
-        if(transmittance) residual.reserve(n);
+        const int quality=refinement ? refinement->quality : 73;
+        const bool texture=refinement && quality>=74 && refinement->cameras>0;
+        if (quality<73 || quality>79) throw std::runtime_error("Unsupported refinement stage");
+        if(transmittance || texture) residual.reserve(n);
+        Views views{};
+        if(texture) {
+            const auto& ref=*refinement;
+            const int w=ref.grid_width,h=ref.grid_height;
+            if(ref.cameras>6 || w<2 || h<2 || w>1024 || h>1024 || !(ref.ground_height>0))
+                throw std::runtime_error("Invalid camera projection batch");
+            views.width=w; views.height=h; views.quality=quality;
+            views.ground=ref.ground_height; views.count=ref.cameras;
+            const size_t cells=size_t(w)*h;
+            const bool upload=!ref.upload_id || uploaded!=ref.upload_id ||
+                w!=uploadedWidth || h!=uploadedHeight || ref.cameras!=uploadedCount;
+            if(upload) uploaded=0;
+            grids.reserve(ref.cameras*cells);
+            images.reserve(ref.cameras*cells*16);
+            owners.reserve(n);
+            for(int k=0;k<ref.cameras;++k) {
+                auto& c=views.cameras[k];
+                c=ref.views[k];
+                if(!c.bgr || !c.grid) throw std::runtime_error("Missing RGB-D camera");
+                auto* grid=grids.ptr+k*cells;
+                auto* image=images.ptr+k*cells*16;
+                if(upload) {
+                    check(cudaMemcpyAsync(grid,c.grid,cells*sizeof(GridVertex),cudaMemcpyHostToDevice,stream));
+                    check(cudaMemcpyAsync(image,c.bgr,cells*16*sizeof(uchar3),cudaMemcpyHostToDevice,stream));
+                }
+                c.grid=grid;
+                c.bgr=reinterpret_cast<const unsigned char*>(image);
+            }
+            uploadedWidth=w; uploadedHeight=h; uploadedCount=ref.cameras;
+            uploaded=ref.upload_id;
+        }
         const Pose* adjacent=nullptr;
         float fraction=0;
         Road road{};
@@ -311,7 +378,7 @@ public:
         }
         const int blocks=(count+255)/256;
         project<<<blocks,256,0,stream>>>(m,count,geometry.ptr,ids.ptr,poses.ptr+frame*tracks,
-            adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr);
+            adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr,quality>=77);
         size_t bytes=0;
         check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ends.ptr,ends.ptr,int(count),stream));
         scratch.reserve(bytes);
@@ -339,13 +406,55 @@ public:
             check(cudaMemcpyAsync(depth.ptr,z,4*n,cudaMemcpyHostToDevice,stream));
         }
         draw<<<grid,dim3(tile,tile),0,stream>>>(m.width,m.height,spans.ptr,indices[1].ptr,
-                                               road,m.focal,ids.ptr,screen.ptr,
-                                               pixels.ptr,depth.ptr,backdrop,transmittance ? residual.ptr : nullptr);
+                                               road,m.focal,ids.ptr,texture ? owners.ptr : nullptr,screen.ptr,
+                                               pixels.ptr,depth.ptr,backdrop,(transmittance || texture) ? residual.ptr : nullptr);
+        if(texture) texturePass<<<(n+255)/256,256,0,stream>>>(m,views,depth.ptr,residual.ptr,
+            owners.ptr,poses.ptr+frame*tracks,adjacent,fraction,pixels.ptr);
+        const uchar3* color=pixels.ptr;
+        int current=-1;
+        if(texture && quality>=78 && refinement->temporal && !backdrop) {
+            current=previous==0 ? 1 : 0;
+            stable[current].reserve(n);
+            staticDepth[current].reserve(n);
+            History old{};
+            const auto& p=previousView;
+            float distance2=0,forward=0,right=0;
+            for(int k=0;k<3;++k) {
+                const float delta=p.eye[k]-m.eye[k];
+                distance2+=delta*delta;
+                forward+=m.axes[6+k]*p.axes[6+k];
+                right+=m.axes[k]*p.axes[k];
+            }
+            if(previous>=0 && !refinement->reset && previousQuality==quality &&
+               previousSource==refinement->pose_source && previousFrame<=frame && frame-previousFrame<=1 &&
+               stamp-times[previousFrame]<=250000000 && p.width==m.width && p.height==m.height &&
+               distance2<9 && forward>.95f && right>.95f && fabsf(p.focal-m.focal)<.15f*m.focal) {
+                old={p,stable[previous].ptr,staticDepth[previous].ptr,frame==previousFrame ? .28f : .70f};
+            }
+            stabilize<<<(n+255)/256,256,0,stream>>>(m,old,pixels.ptr,depth.ptr,owners.ptr,
+                                                    stable[current].ptr,staticDepth[current].ptr);
+            restored.reserve(n);
+            if(old.colors) {
+                recoverDetail<<<(n+255)/256,256,0,stream>>>(m.width,m.height,stable[current].ptr,
+                    staticDepth[current].ptr,pixels.ptr,restored.ptr);
+                color=restored.ptr;
+            }
+        }
+        if(quality>=77) {
+            detail.reserve(n);
+            detailPass<<<(n+255)/256,256,0,stream>>>(m.width,m.height,color,depth.ptr,detail.ptr);
+            color=detail.ptr;
+        }
         check(cudaGetLastError());
         if(transmittance) check(cudaMemcpyAsync(transmittance,residual.ptr,n,cudaMemcpyDeviceToHost,stream));
-        check(cudaMemcpyAsync(bgr,pixels.ptr,3*n,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(bgr,color,3*n,cudaMemcpyDeviceToHost,stream));
         check(cudaMemcpyAsync(z,depth.ptr,4*n,cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));
+        previous=current;
+        previousFrame=frame;
+        previousView=m;
+        previousQuality=quality;
+        previousSource=refinement ? refinement->pose_source : 0;
     }
 };
 } // namespace

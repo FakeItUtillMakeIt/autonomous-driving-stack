@@ -175,6 +175,50 @@ std::shared_ptr<const Points> surfacePoints(const core::TemporalOccupancySnapsho
     }));
 }
 
+// Only reliable, shared 3D samples constrain relative exposure. A small
+// diagonal prior anchors the mean gain and handles disconnected lenses.
+std::array<float,6> nativeExposure(const CameraSurfaces& s) {
+    std::array<float,6> gains{1,1,1,1,1,1};
+    const int n=int(s.sky.size());
+    if (!n || n>6 || s.grids.size()!=s.sky.size() || s.width<2 || s.height<2) return gains;
+    for (const auto& grid:s.grids) if (grid.size()!=size_t(s.width)*s.height) return gains;
+    auto luma=[](const SurfaceVertex& v) {
+        if (v.kind==SurfaceVertex::Sky || v.kind==SurfaceVertex::Traffic ||
+            v.kind==SurfaceVertex::Discontinuity || !(v.camera_z>2 && v.camera_z<35)) return 0.f;
+        return .114f*v.bgr[0]+.587f*v.bgr[1]+.299f*v.bgr[2];
+    };
+    cv::Matx<float,6,6> a=cv::Matx<float,6,6>::eye()*2.f;
+    cv::Vec<float,6> b=cv::Vec<float,6>::all(0);
+    std::vector<float> ratios;
+    for (int i=0;i<n;++i) for (int j=i+1;j<n;++j) {
+        ratios.clear();
+        const auto& cam=s.sky[j];
+        for (int y=3;y<s.height;y+=7) for (int x=3;x<s.width;x+=7) {
+            const auto& v=s.grids[i][y*s.width+x];
+            const float l=luma(v);
+            if (!(l>24 && l<226)) continue;
+            const auto p=cam.rays*(v.world-cam.eye);
+            if (!(p[2]>2)) continue;
+            const float u=p[0]/(4*p[2]),h=p[1]/(4*p[2]);
+            if (!(u>=0 && h>=0 && u<s.width && h<s.height)) continue;
+            const auto& other=s.grids[j][int(h)*s.width+int(u)];
+            const float r=luma(other);
+            if (r>24 && r<226 && std::abs(p[2]-other.camera_z)<.08f+.025f*p[2])
+                ratios.push_back(std::log(r/l));
+        }
+        if (ratios.size()<8) continue;
+        auto mid=ratios.begin()+ratios.size()/2;
+        std::nth_element(ratios.begin(),mid,ratios.end());
+        const float weight=std::min(8.f,float(ratios.size())/8);
+        const float delta=std::clamp(*mid,-.22f,.22f)*weight;
+        a(i,i)+=weight; a(j,j)+=weight; a(i,j)-=weight; a(j,i)-=weight;
+        b[i]+=delta; b[j]-=delta;
+    }
+    const auto x=a.solve(b,cv::DECOMP_CHOLESKY);
+    for (int i=0;i<n;++i) gains[i]=std::exp(std::clamp(x(i),-.12f,.12f));
+    return gains;
+}
+
 Points occupancySurface(const core::OccupancyPacket& grid) {
     if (!grid.gridValid() || grid.classes.size()!=grid.cellCount())
         throw std::invalid_argument("invalid semantic occupancy geometry");
@@ -290,6 +334,36 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
             NativeRefinement refinement;
             if (camera.gaussian_refine) {
                 refinement.motion_ns=motion_ns;
+                refinement.quality=camera.gaussian_quality;
+                refinement.temporal=camera.taa;
+                refinement.reset=reset_map;
+                refinement.pose_source=int(pose.pose_source);
+                if (refinement.quality>=74 && surfaces && !surfaces->sky.empty()) {
+                    static_assert(sizeof(GridVertex)==sizeof(SurfaceVertex) &&
+                                  offsetof(GridVertex,pad)==offsetof(SurfaceVertex,kind) &&
+                                  SurfaceVertex::Ground==1 && SurfaceVertex::Discontinuity==3 &&
+                                  SurfaceVertex::Structure==7 && SurfaceVertex::Traffic==8 && SurfaceVertex::Sky==9);
+                    const auto& s=*surfaces;
+                    if (s.sky.size()>6 || s.sky.size()!=s.grids.size() || s.pixels.size()!=s.sky.size())
+                        throw std::runtime_error("Incomplete native camera batch");
+                    refinement.upload_id=upload_id;
+                    refinement.ground_height=std::max(1.f,mesh.eye[2]-float(pose.ego_z)-s.plane[2]);
+                    refinement.grid_width=s.width;
+                    refinement.grid_height=s.height;
+                    const auto gains=refinement.quality>=76 ? nativeExposure(s) : std::array<float,6>{};
+                    for (size_t k=0;k<s.sky.size();++k) {
+                        if (!s.pixels[k].isContinuous() || s.pixels[k].cols!=4*s.width ||
+                            s.pixels[k].rows!=4*s.height || s.grids[k].size()!=size_t(s.width)*s.height)
+                            throw std::runtime_error("Invalid native RGB-D camera");
+                        auto& c=refinement.views[refinement.cameras++];
+                        std::copy_n(s.sky[k].rays.val,9,c.rays);
+                        std::copy_n(s.sky[k].eye.val,3,c.eye);
+                        c.bgr=s.pixels[k].data;
+                        c.grid=reinterpret_cast<const GridVertex*>(s.grids[k].data());
+                        if (refinement.quality>=76) c.gain=gains[k];
+                    }
+                    if (refinement.quality>=76) residual.release();
+                }
                 if (surfaces && !surfaces->road.empty() && surfaces->road.isContinuous()) {
                     auto local=surfaces->road_to_world.get_minor<3,3>(0,0);
                     for (int i=0;i<3;++i) local(i,2)-=mesh.eye[i];

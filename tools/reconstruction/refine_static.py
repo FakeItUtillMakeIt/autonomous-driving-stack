@@ -72,7 +72,7 @@ def gradient_loss(residual, valid):
     return total*.5
 
 
-def step(cloud, planes, item, rate):
+def step(cloud, planes, item, rate, *, adaptive=False):
     k, view, image, mask, depth = item
     h, w = depth.shape
     k, view = gpu(k), gpu(view)
@@ -98,6 +98,10 @@ def step(cloud, planes, item, rate):
     anchor = delta.square().sum(1)+3*gap.square()
     loss = (photo+.38*gradient_loss(residual, support)+.7*geometry.sum()/measured.sum().clamp_min(1)
             +.5*anchor.mean())
+    if adaptive:
+        # Protect measured high-frequency colors when redistributing opacity.
+        measured_rgb = (residual.square().mean(2)*measured).sum()/measured.sum().clamp_min(1)
+        loss = loss+1.5*measured_rgb
     grad, = torch.autograd.grad(loss, data)
     cloud.update(idx, grad, rate)
 
@@ -111,7 +115,7 @@ def adapt_static(model, cloud, planes, budget):
     count = cloud.count[:n]
     alpha = cloud.data[:n, 10].sigmoid()
     width = cloud.data[:n, 9].exp()
-    prune = (count >= 5) & (alpha < .12)
+    prune = (count >= 5) & (alpha < .09)
     eligible = (count >= 5) & (width > .035) & (alpha > .35)
     score = cloud.importance[:n]*width/count.clamp_min(1).sqrt()
     limit = min(n//8, budget-n+int(prune.sum()))
@@ -174,8 +178,9 @@ def main():
         for j, index in enumerate(rng.permutation(len(train))):
             progress = (epoch+j/len(train))/args.epochs
             # A previously fitted V8 background needs smaller appearance steps.
-            rate = .16 if args.static_budget is not None else .45
-            step(cloud, planes, train[index], rate*(1-.85*progress))
+            rate = .4 if args.static_budget is not None else .45
+            step(cloud, planes, train[index], rate*(1-.85*progress),
+                 adaptive=args.static_budget is not None)
             if j % 200 == 0:
                 print('epoch', epoch+1, 'step', j, 'elapsed', round(time.perf_counter()-start, 2), flush=True)
         if epoch == 0 and args.static_budget is not None:

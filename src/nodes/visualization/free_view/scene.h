@@ -7,6 +7,7 @@
 
 namespace lidar_core::nodes::view {
 
+Points occupancySurface(const core::OccupancyPacket& grid);
 std::shared_ptr<const Points> surfacePoints(const core::TemporalOccupancySnapshot& s);
 
 struct NeuralStats { int filled=0, stabilized=0; };

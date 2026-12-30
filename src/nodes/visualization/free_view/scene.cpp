@@ -141,30 +141,50 @@ void rasterCpu(const std::vector<Projected>& pts, cv::Mat& img, cv::Mat1f& z) {
             pixels[i][j]=cv::saturate_cast<unsigned char>(s[j]/s[3]);
     }
 }
-} // namespace
 
-std::shared_ptr<const Points> surfacePoints(const core::TemporalOccupancySnapshot& s) {
-    auto points=std::make_shared<Points>();
-    if (s.width<=0 || s.height<=0 || s.depth<=0 || !(s.resolution>0) ||
+template<class Grid, class Color>
+Points extractSurface(const Grid& s,float resolution,Color color) {
+    Points points;
+    if (s.width<=0 || s.height<=0 || s.depth<=0 || !(resolution>0) ||
         s.classes.size()/s.width/s.height!=size_t(s.depth) ||
         s.classes.size()!=size_t(s.width)*s.height*s.depth) return points;
-    const auto& palette=temporalMapSemanticColors();
-    const bool colored=s.hasColor();
     for (int x=0;x<s.width;++x) for (int y=0;y<s.height;++y) for (int z=0;z<s.depth;++z) {
-        const size_t i=s.index(x,y,z);
+        const size_t i=(size_t(x)*s.height+y)*s.depth+z;
         const auto cls=s.classes[i];
         if (!cls) continue;
         if (x>0 && y>0 && z>0 && x+1<s.width && y+1<s.height && z+1<s.depth &&
-            s.classes[s.index(x-1,y,z)] && s.classes[s.index(x+1,y,z)] &&
-            s.classes[s.index(x,y-1,z)] && s.classes[s.index(x,y+1,z)] &&
+            s.classes[i-size_t(s.height)*s.depth] && s.classes[i+size_t(s.height)*s.depth] &&
+            s.classes[i-s.depth] && s.classes[i+s.depth] &&
             s.classes[i-1] && s.classes[i+1]) continue;
-        auto bgr=palette[cls<palette.size()?cls:0];
-        if (colored) bgr=s.color_valid[i] ? cv::Vec3b(s.rgb[3*i+2],s.rgb[3*i+1],s.rgb[3*i])
-                                         : cv::Vec3b(50,44,44);
-        points->push_back({s.origin_x+(x+.5f)*s.resolution,s.origin_y+(y+.5f)*s.resolution,
-                           s.origin_z+(z+.5f)*s.resolution,.43f*s.resolution,bgr[2],bgr[1],bgr[0]});
+        const auto bgr=color(i,cls);
+        points.push_back({s.origin_x+(x+.5f)*resolution,s.origin_y+(y+.5f)*resolution,
+                           s.origin_z+(z+.5f)*resolution,.43f*resolution,bgr[2],bgr[1],bgr[0]});
     }
     return points;
+}
+
+} // namespace
+
+std::shared_ptr<const Points> surfacePoints(const core::TemporalOccupancySnapshot& s) {
+    const auto& palette=temporalMapSemanticColors();
+    const bool colored=s.hasColor();
+    return std::make_shared<Points>(extractSurface(s,s.resolution,[&](size_t i,uint8_t cls) {
+        if (!colored) return palette[cls<palette.size()?cls:0];
+        return s.color_valid[i] ? cv::Vec3b(s.rgb[3*i+2],s.rgb[3*i+1],s.rgb[3*i])
+                                : cv::Vec3b(50,44,44);
+    }));
+}
+
+Points occupancySurface(const core::OccupancyPacket& grid) {
+    if (!grid.gridValid() || grid.classes.size()!=grid.cellCount())
+        throw std::invalid_argument("invalid semantic occupancy geometry");
+    // Use muted base colors so the existing planning and tracking overlays stay legible.
+    return extractSurface(grid,grid.voxel_size,[&](size_t i,uint8_t cls) {
+        if (cls==9 || cls==10) return cv::Vec3b(74,91,48);
+        if (cls==11 || cls==12 || cls==17) return cv::Vec3b(89,75,63);
+        const float shade=.55f+.45f*float(i%grid.depth)/grid.depth;
+        return cv::Vec3b(64,75,225)*shade;
+    });
 }
 
 cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) const {
@@ -178,9 +198,9 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
     if (camera.virtual_view && perception) {
         cv::Mat img(view.height,view.width,CV_8UC3,cv::Scalar(37,28,22));
         cv::Mat1f depth=virtualGround(*perception,meshView(view),img);
-        composite(view,pose,nullptr,camera.ego_vehicle,{},img,depth,perception.get(),Layers::All,
+        composite(view,pose,nullptr,camera.ego_vehicle,{},img,depth,perception.get(),camera.virtual_layers,
                   {},navigation.get(),simulation_time,nullptr,camera.vehicle.get(),{},&view,false,false,nullptr);
-        paintLegend(*perception,Layers::All,img);
+        paintLegend(*perception,camera.virtual_layers,img);
         return img;
     }
     if (points) {

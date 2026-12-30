@@ -80,7 +80,7 @@ FlashOCC 双引擎、两档在线深度引擎及各自的 ONNX 随 Git LFS 分�
 | 查看检测框和轨迹图 | `full` | [SSC-RS 与 A*](config/planning/pipeline_sscrs_astar.json) | 自带点云 |
 | 接收实时点云 | `full` | [默认 UDP 管线](config/integrated/pipeline.json) | UDP 2368 端口的原始 XYZI 点云包 |
 | 体验自由视角 | `offline-view` 或 `full` | [高斯地图](config/visualization/pipeline_gaussian_view.json) | nuScenes 点云、六路图像、标定和位姿 |
-| 纯视觉占用与规划 | `full` | [仅规划](config/planning/pipeline_vision_planning.json) · [规划与高斯显示](config/integrated/pipeline_vision_gaussian_planning.json) | 六相机图像和标定、FlashOCC 双引擎。显示另需位姿和深度引擎 |
+| 纯视觉占用与规划 | `full` | [仅规划](config/planning/pipeline_vision_planning.json) · [占用显示](config/integrated/pipeline_vision_occupancy_planning.json) · [高斯显示](config/integrated/pipeline_vision_gaussian_planning.json) | 六相机图像和标定、FlashOCC 双引擎。显示需要位姿，高斯实景另需深度引擎 |
 | 激光与视觉融合占用 | `full` | [基础融合](config/integrated/pipeline_fusion_gaussian_planning.json) · [加入 SSC-RS](config/integrated/pipeline_fusion_sscrs_gaussian_planning.json) | nuScenes 六相机、点云、位姿、FlashOCC 双引擎和深度引擎，后者另需 SSC-RS |
 | 动态避障与速度规划 | `full` | [动态规划](config/integrated/pipeline_dynamic_planning.json) | 与 SSC-RS 融合共用场景、位姿和模型 |
 | 检测与占用联合规划 | `full` | [轻量版](config/integrated/pipeline_dynamic_detection_fast.json) · [完整版](config/integrated/pipeline_dynamic_detection.json) | 基础融合加 PointPillars，完整版另需 SSC-RS |
@@ -375,6 +375,14 @@ python3 tools/nuscenes/prepare_nuscenes_mini.py --camera-only --scene scene-0103
 ```
 
 [仅规划配置](config/planning/pipeline_vision_planning.json)由相机帧直接触发 FlashOCC。A* 设置 `costmap_only=true`，逐帧根据占用代价地图规划，在日志中输出路径点数和可行性。运行时无需 `poses.csv`、深度引擎、激光点云或目标框。此示例没有在线目标跟踪，未接入控制器。
+
+[实时占用显示](config/integrated/pipeline_vision_occupancy_planning.json)使用同一批六路回放图像在线推理 FlashOCC。显示端读取 `poses.csv`，直接绘制占用、跟踪框、速度和规划路径，不加载相机纹理或深度引擎。默认显示地面占用，按 `V` 切换三维占用表面，按 `P` 切换当前视图的叠加图层。建图和渲染的目标频率分别为 10 Hz 和 30 Hz。
+
+```bash
+(cd build && ./lidar_app --config ../config/integrated/pipeline_vision_occupancy_planning.json --interactive)
+```
+
+去掉 `--interactive` 可录制到 `output/vision/occupancy_planning.mp4`。
 
 [高斯显示配置](config/integrated/pipeline_vision_gaussian_planning.json)另外使用 294 档[在线深度引擎](docs/visualization/free_view.md#在线深度估计)，根据 FlashOCC 预测表面估计单目深度的米制尺度。建图使用相机曝光时刻的外部位姿 `poses.csv`，尚未实现视觉里程计。可视化深度误差不会写入 A* 代价地图。
 

@@ -114,6 +114,10 @@ TEST(FreeView, VirtualViewSwitchAndMatchedCameraGuard) {
     Camera camera(nlohmann::json::object());
     camera.key('v');
     EXPECT_TRUE(camera.virtual_view);
+    EXPECT_EQ(camera.virtual_layers,Layers::All);
+    camera.key('p');
+    EXPECT_EQ(camera.virtual_layers,Layers::Path);
+    EXPECT_EQ(camera.layers,Layers::Off);
     camera.key('v');
     EXPECT_FALSE(camera.virtual_view);
     EXPECT_THROW(Camera(nlohmann::json({{"view3d_render_hz",30},{"view3d_neural_layers","tmp"}})),
@@ -463,6 +467,33 @@ TEST(FreeView, RejectInvalidConfig) {
                  {{"video_path_3d","test.mp4"},{"video_fps",0}}),std::invalid_argument);
     MapOptions bad; bad.voxel=0;
     EXPECT_THROW((void)GaussianMap(bad),std::invalid_argument);
+}
+
+TEST(FreeView, SemanticOccupancyMapDoesNotNeedCameras) {
+    auto& factory=core::NodeFactory::instance();
+    nlohmann::json params={{"geometry_source","occupancy"},{"semantic_only",true}};
+    auto node=factory.create("gaussian_map",params);
+    ASSERT_TRUE(node);
+    ASSERT_TRUE(node->start());
+    node->stop();
+    params["textured_surfaces"]=true;
+    EXPECT_THROW(factory.create("gaussian_map",params),std::invalid_argument);
+    params["textured_surfaces"]=false;
+    params["depth_engine"]="depth.plan";
+    EXPECT_THROW(factory.create("gaussian_map",params),std::invalid_argument);
+
+    core::OccupancyPacket grid;
+    grid.width=grid.height=grid.depth=3;
+    grid.classes.assign(grid.cellCount(),9);
+    const auto road=occupancySurface(grid);
+    ASSERT_EQ(road.size(),26u);
+    EXPECT_GT(road.front().g,road.front().r);
+    grid.classes[0]=1;
+    const auto obstacle=occupancySurface(grid);
+    ASSERT_EQ(obstacle.size(),26u);
+    EXPECT_GT(obstacle.front().r,obstacle.front().g);
+    grid.classes.pop_back();
+    EXPECT_THROW(occupancySurface(grid),std::invalid_argument);
 }
 
 TEST(FreeView, SurfaceExtractionAndPalette) {

@@ -40,6 +40,12 @@ def validate(config, work_dir, models_only=False):
         if not isinstance(params, dict):
             raise ValueError(f"{name}.params must be an object")
         required = set(REQUIRED.get(kind, ()))
+        if kind == "gaussian_map" and params.get("semantic_only"):
+            if (params["semantic_only"] is not True or params.get("geometry_source") != "occupancy" or
+                    any(params.get(k) for k in ("textured_surfaces", "reality_view", "depth_engine",
+                                                "depth_dir", "surface_dir", "temporal_depth"))):
+                raise ValueError(f"{name} semantic_only requires untextured occupancy without depth inputs")
+            required.discard("camera_manifest")
         if kind == "flashocc_trt_infer":
             mode = params.get("input_type", "cloud")
             if mode == "cloud":
@@ -108,7 +114,7 @@ def validate(config, work_dir, models_only=False):
         manifest = next(n["params"]["camera_manifest"] for n in config["nodes"] if n["id"] == "source")
         for n in config["nodes"]:
             if n["type"] == "gaussian_map" and (n["params"].get("geometry_source") != "occupancy"
-                    or n["params"]["camera_manifest"] != manifest):
+                    or (not n["params"].get("semantic_only") and n["params"]["camera_manifest"] != manifest)):
                 raise ValueError("vision map requires occupancy geometry and the source camera manifest")
     downstream = {name: [] for name in nodes}
     for edge in config["edges"]:

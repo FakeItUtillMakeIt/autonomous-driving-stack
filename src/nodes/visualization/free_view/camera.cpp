@@ -94,8 +94,12 @@ void Camera::key(int k) {
     const float d = distance * .06f;
     switch (k) {
         case 'v': virtual_view=!virtual_view; break;
-        case 'p': layers=layers==Layers::All ? Layers::Path :
-                         layers==Layers::Path ? Layers::Off : Layers::All; break;
+        case 'p': {
+            auto& active=virtual_view ? virtual_layers : layers;
+            active=active==Layers::All ? Layers::Path :
+                   active==Layers::Path ? Layers::Off : Layers::All;
+            break;
+        }
         case 'w': move(d,0,0); break;
         case 's': move(-d,0,0); break;
         case 'a': move(0,-d,0); break;

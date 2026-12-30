@@ -1,6 +1,7 @@
 #pragma once
 #include "raster.h"
 #include <string>
+#include <vector>
 
 namespace lidar_core::nodes::view {
 
@@ -11,7 +12,23 @@ struct NativeCamera {
     const GridVertex* grid=nullptr;
 };
 
+struct LiveTrack {
+    float x,y,z;
+    int category,id;
+};
+
+struct ActorShift {
+    float x=0,y=0,z=0;
+    int track=-1;
+};
+
+struct LiveActors {
+    std::vector<ActorShift> shifts;
+    std::vector<Splat> samples;
+};
+
 struct NativeRefinement {
+    const LiveActors* live=nullptr;
     int64_t motion_ns=0;
     int quality=73;
     bool temporal=false,reset=false;
@@ -29,6 +46,8 @@ struct NativeRefinement {
 // Immutable scene parameters and a reusable CUDA workspace shared by camera copies.
 class NativeScene {
 public:
+    virtual std::vector<ActorShift> match(uint64_t frame,uint64_t stamp,
+                                          const std::vector<LiveTrack>& observations) const = 0;
     virtual ~NativeScene() = default;
     // With a backdrop, BGR and depth initially contain the online scene.
     // Optional residual transmittance in [0,255] for far-field camera compositing.
@@ -41,6 +60,7 @@ public:
 struct NativeOptions {
     std::string environment,motion;
     unsigned static_budget=0;
+    bool live=false;
 };
 
 std::shared_ptr<NativeScene> loadNativeScene(const std::string& path,const NativeOptions& options={});

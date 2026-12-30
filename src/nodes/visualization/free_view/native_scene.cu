@@ -139,6 +139,21 @@ __global__ void project(MeshView m,int count,const Geometry* geometry,const unsi
     screen[i]={u,v,d,yy/det,-xy/det,xx/det,opacity,color(sh+i*coeffs,coarse ? 4 : coeffs,x,y,z)};
 }
 
+// Online RGB-D and rolling-map samples participate in the same depth sort as RVGS.
+__global__ void projectObserved(MeshView m,unsigned n,const Splat* points,
+                                Footprint* screen,Bounds* bins,uint64_t* counts) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    counts[i]=0;
+    Projected p;
+    if(!projectSplat(points[i],m,true,p)) return;
+    const Bounds b={p.x0/tile,p.y0/tile,p.x1/tile+1,p.y1/tile+1};
+    bins[i]=b;
+    counts[i]=(b.right-b.left)*(b.bottom-b.top);
+    screen[i]={p.u+.5f,p.v+.5f,p.depth,p.xx,p.xy,p.yy,p.opacity,
+               {p.r/255.f,p.g/255.f,p.b/255.f}};
+}
+
 // Sorting the combined tile/depth key puts each tile in front-to-back order.
 __global__ void emit(int count,int cols,const Footprint* screen,const Bounds* bins,
                      const uint64_t* ends,uint64_t* keys,unsigned* indices) {
@@ -192,7 +207,7 @@ __device__ uchar3 roadColor(Road road,float x,float y,float depth,uchar3 rgb) {
 }
 
 __global__ void draw(int width,int height,const int2* spans,const unsigned* indices,
-                     Road road,float focal,const unsigned* ids,unsigned* owners,
+                     Road road,float focal,const unsigned* ids,unsigned* owners,unsigned baseCount,unsigned movingEnd,
                      const Footprint* screen,uchar3* pixels,float* depth,bool backdrop,unsigned char* transmittance) {
     constexpr int batch=tile*tile;
     __shared__ Footprint cache[batch];
@@ -208,7 +223,7 @@ __global__ void draw(int width,int height,const int2* spans,const unsigned* indi
         if(base+lane<span.y) {
             const auto idx=indices[base+lane];
             cache[lane]=screen[idx];
-            if(road.texels || owners) instance[lane]=ids[idx];
+            if(road.texels || owners) instance[lane]=idx<baseCount ? ids[idx] : (idx<movingEnd ? ~0u : 0u);
         }
         __syncthreads();
         if(done) continue;
@@ -275,7 +290,12 @@ class Renderer final : public NativeScene {
     StaticPages pages;
     Buffer<unsigned> ids,indices[2];
     Buffer<Geometry> geometry;
-    Buffer<Pose> poses;
+    Buffer<Pose> poses,livePose;
+    std::vector<Pose> recorded;
+    std::vector<bool> hasAsset;
+    Buffer<Splat> observed;
+    std::vector<Pose> adjusted;
+    uint64_t observedUpload=0;
     Buffer<float3> sh;
     Buffer<Footprint> screen;
     Buffer<Bounds> bins;
@@ -396,6 +416,14 @@ public:
         }
         // Convert yaw-only scenes once. Bound host memory even for long recordings.
         const size_t total=frames*tracks;
+        if(options.live) {
+            if(!layered) throw std::runtime_error("Live actors require RVGS0002");
+            recorded.reserve(total);
+            hasAsset.resize(tracks);
+            for(auto label:labels) hasAsset[label]=true;
+            livePose.reserve(2*tracks);
+            adjusted.resize(2*tracks);
+        }
         poses.reserve(total);
         std::vector<Pose> batch(std::min<size_t>(total,65536));
         std::vector<float> legacy(layered ? 0 : batch.size()*5);
@@ -416,6 +444,7 @@ public:
                    (layered && (start+i)%tracks==0 && (p.x || p.y || p.z || p.w!=1 || p.i || p.j || p.k)))
                     throw std::runtime_error("Invalid RVGS rigid transform");
             }
+            if(options.live) recorded.insert(recorded.end(),batch.begin(),batch.begin()+n);
             check(cudaMemcpy(poses.ptr+start,batch.data(),n*sizeof(Pose),cudaMemcpyHostToDevice));
         }
         if(!options.motion.empty()) loadMotion(options.motion,labels,options.static_budget!=0);
@@ -438,6 +467,36 @@ public:
         check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
     }
     ~Renderer() override { cudaStreamDestroy(stream); }
+
+    std::vector<ActorShift> match(uint64_t frame,uint64_t stamp,
+                                  const std::vector<LiveTrack>& observations) const override {
+        if(recorded.empty() || frame>=times.size() || times[frame]!=stamp)
+            throw std::runtime_error("Live actor clock mismatch");
+        const auto* table=recorded.data()+frame*tracks;
+        struct Edge {float cost; unsigned slot; const LiveTrack* object;};
+        std::vector<Edge> edges;
+        for(unsigned i=1;i<tracks;++i) {
+            const auto& p=table[i];
+            if(!hasAsset[i] || !(p.w || p.i || p.j || p.k)) continue;
+            for(const auto& o:observations) {
+                if(o.id<0 || o.category<0 || o.category>2 || types[i]!=o.category+1 ||
+                   !(std::abs(p.z-o.z)<1.3f)) continue;
+                const float d=std::hypot(p.x-o.x,p.y-o.y);
+                if(d<(o.category==0 ? 2.2f : .95f)) edges.push_back({d,i,&o});
+            }
+        }
+        std::sort(edges.begin(),edges.end(),[](const Edge& a,const Edge& b){return a.cost<b.cost;});
+        std::vector<int> used;
+        std::vector<ActorShift> out(tracks);
+        for(const auto& e:edges) {
+            const auto& o=*e.object;
+            if(out[e.slot].track>=0 || std::find(used.begin(),used.end(),o.id)!=used.end()) continue;
+            used.push_back(o.id);
+            const auto& p=table[e.slot];
+            out[e.slot]={o.x-p.x,o.y-p.y,std::clamp(o.z-p.z,-.25f,.25f),o.id};
+        }
+        return out;
+    }
 
     void render(const MeshView& m,uint64_t frame,uint64_t stamp,unsigned char* bgr,
                 float* z,bool backdrop,unsigned char* transmittance,
@@ -521,9 +580,41 @@ public:
             const auto next=adjacent ? size_t(adjacent-poses.ptr)/tracks : frame;
             motion={motionIndex.ptr,displacements.ptr+frame*motionCount,displacements.ptr+next*motionCount};
         }
-        const auto active=pages.enabled() ? pages.select(m,geometry.ptr,sh.ptr,stream) : count;
+        const Pose* currentPose=poses.ptr+frame*tracks;
+        const auto* live=refinement ? refinement->live : nullptr;
+        if(live && (recorded.empty() || live->shifts.size()!=tracks || live->samples.size()>24000))
+            throw std::runtime_error("Invalid live actor snapshot");
+        if(!recorded.empty() && !live) throw std::runtime_error("Missing live actor snapshot");
+        if(live) {
+            const auto next=adjacent ? size_t(adjacent-poses.ptr)/tracks : frame;
+            for(int b=0;b<2;++b) for(unsigned j=0;j<tracks;++j) {
+                Pose p=recorded[(b ? next : frame)*tracks+j];
+                const auto& delta=live->shifts[j];
+                if(j && delta.track<0) p={};
+                else if(j) {p.x+=delta.x; p.y+=delta.y; p.z+=delta.z;}
+                adjusted[b*tracks+j]=p;
+            }
+            check(cudaMemcpyAsync(livePose.ptr,adjusted.data(),adjusted.size()*sizeof(Pose),cudaMemcpyHostToDevice,stream));
+            currentPose=livePose.ptr;
+            if(adjacent) adjacent=livePose.ptr+tracks;
+        }
+        const unsigned baseCount=pages.enabled() ? pages.select(m,geometry.ptr,sh.ptr,stream) : count;
+        const unsigned movers=live ? live->samples.size() : 0;
+        const unsigned extra=movers;
+        const unsigned active=baseCount+extra;
+        if(extra) {
+            observed.reserve(24000);
+            screen.reserve(count+24000); bins.reserve(count+24000); ends.reserve(count+24000);
+            if(!refinement->upload_id || refinement->upload_id!=observedUpload) {
+                if(movers) check(cudaMemcpyAsync(observed.ptr,live->samples.data(),movers*sizeof(Splat),
+                                                cudaMemcpyHostToDevice,stream));
+                observedUpload=refinement->upload_id;
+            }
+            projectObserved<<<(extra+255)/256,256,0,stream>>>(m,extra,observed.ptr,
+                screen.ptr+baseCount,bins.ptr+baseCount,ends.ptr+baseCount);
+        }
         const int blocks=(active+255)/256;
-        project<<<blocks,256,0,stream>>>(m,active,geometry.ptr,ids.ptr,poses.ptr+frame*tracks,
+        project<<<blocks,256,0,stream>>>(m,baseCount,geometry.ptr,ids.ptr,currentPose,
             adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr,quality>=77,motion,pages.enabled());
         size_t bytes=0;
         check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ends.ptr,ends.ptr,int(active),stream));
@@ -552,10 +643,10 @@ public:
             check(cudaMemcpyAsync(depth.ptr,z,4*n,cudaMemcpyHostToDevice,stream));
         }
         draw<<<grid,dim3(tile,tile),0,stream>>>(m.width,m.height,spans.ptr,indices[1].ptr,
-                                               road,m.focal,ids.ptr,texture ? owners.ptr : nullptr,screen.ptr,
+                                               road,m.focal,ids.ptr,texture ? owners.ptr : nullptr,baseCount,baseCount+movers,screen.ptr,
                                                pixels.ptr,depth.ptr,backdrop,(transmittance || texture) ? residual.ptr : nullptr);
         if(texture) texturePass<<<(n+255)/256,256,0,stream>>>(m,views,depth.ptr,residual.ptr,
-            owners.ptr,poses.ptr+frame*tracks,adjacent,fraction,pixels.ptr);
+            owners.ptr,currentPose,adjacent,fraction,pixels.ptr);
         const uchar3* color=pixels.ptr;
         int current=-1;
         if(texture && quality>=78 && refinement->temporal && !backdrop) {

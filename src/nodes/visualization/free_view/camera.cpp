@@ -78,6 +78,9 @@ Camera::Camera(const nlohmann::json& j) {
     follow = j.value("view3d_follow_ego", mode!="world");
     rotating = j.value("view3d_auto_rotate", mode=="orbit");
     NativeOptions options;
+    options.live=live_actors=j.value("view3d_live_actors",false);
+    if(live_actors && (!gaussian_refine || gaussian_quality<76))
+        throw std::invalid_argument("Live actors require native quality >= 76");
     options.static_budget=j.value("view3d_static_budget",0u);
     if (options.static_budget && scene.empty()) throw std::invalid_argument("Paging requires RVGS");
     options.motion=j.value("view3d_articulation_file","");

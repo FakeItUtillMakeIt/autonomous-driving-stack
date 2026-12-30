@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
                         help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
     parser.add_argument("--articulation", type=Path, help="Baked nonrigid actor offsets")
+    parser.add_argument("--live-actors", action="store_true", help="Drive RVGS v2 actors from current tracks")
     parser.add_argument("--static-budget", type=int, help="GPU static page budget, rounded down to 4096")
     parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
     parser.add_argument("--azimuth", type=float)
@@ -185,6 +186,10 @@ def main():
             m["native_context_only"]=True
             for key in ("gaussian_network", "dense_splat_budget", "dense_keyframes", "vehicle_texture_frames"):
                 m.pop(key, None)
+    if args.live_actors:
+        if (args.gaussian_quality or 0)<76 or not m.get("use_tracks"):
+            parser.error("--live-actors requires tracking and --gaussian-quality >=76")
+        v["view3d_live_actors"]=True
     if args.static_budget is not None:
         if not args.gaussian_scene or not 4096<=args.static_budget<=10000000:
             parser.error("--static-budget requires RVGS and 4096..10000000 splats")

@@ -333,6 +333,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 residual.create(img.size());
             NativeRefinement refinement;
             if (camera.gaussian_refine) {
+                refinement.live=actors.get();
                 refinement.motion_ns=motion_ns;
                 refinement.quality=camera.gaussian_quality;
                 refinement.temporal=camera.taa;

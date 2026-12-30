@@ -1,4 +1,5 @@
 #include "timeline.h"
+#include "native_scene.h"
 #include "nodes/visualization/gaussian/camera_surface.h"
 #include "temporal_resolve.h"
 #include "local_map.h"
@@ -23,6 +24,53 @@
 
 namespace lidar_core::nodes::view {
 namespace {
+
+// Produce one immutable live snapshot per sensor frame. Renderer interpolation never
+// advances association state and disabling the HUD does not change these observations.
+std::shared_ptr<const LiveActors> liveActors(const NativeScene& native,const GaussianPacket& packet) {
+    if(!packet.surfaces) throw std::runtime_error("Missing live RGB-D observation");
+    const auto& s=*packet.surfaces;
+    // The fast context omits mesh occluders but always carries synchronized boxes.
+    CameraSurfaces boxes;
+    boxes.setOccluders(packet.world_from_lidar,packet.tracks);
+    std::vector<LiveTrack> tracks;
+    for(const auto& o:boxes.occluders) {
+        const auto p=(o.corners[0]+o.corners[7])*.5f;
+        tracks.push_back({p[0],p[1],p[2],o.box.class_id,o.box.track_id});
+    }
+    auto live=std::make_shared<LiveActors>();
+    live->shifts=native.match(packet.frame_id,packet.timestamp_ns,tracks);
+    std::vector<int> matched;
+    for(const auto& shift:live->shifts) if(shift.track>=0) matched.push_back(shift.track);
+    boxes.occluders.erase(std::remove_if(boxes.occluders.begin(),boxes.occluders.end(),[&](const auto& o) {
+        return std::find(matched.begin(),matched.end(),o.box.track_id)==matched.end();
+    }),boxes.occluders.end());
+    // Retain current RGB-D samples on traffic that lacks a corresponding asset.
+    for(const auto& grid:s.grids) for(const auto& v:grid) {
+        if(v.kind!=SurfaceVertex::Traffic || !(v.camera_z>1 && v.camera_z<40)) continue;
+        bool covered=false;
+        for(const auto& o:boxes.occluders) {
+            const auto d=v.world-(o.corners[0]+o.corners[7])*.5f;
+            if(std::abs(d[2])<o.box.h*.6f && d[0]*d[0]+d[1]*d[1]<.32f*(o.box.w*o.box.w+o.box.l*o.box.l)) {
+                covered=true;
+                break;
+            }
+        }
+        if(!covered) {
+            Splat p{v.world[0],v.world[1],v.world[2],std::clamp(v.camera_z*.004f,.035f,.12f),
+                    v.bgr[2],v.bgr[1],v.bgr[0]};
+            p.opacity=195;
+            live->samples.push_back(p);
+        }
+    }
+    if(live->samples.size()>24000) {
+        for(size_t i=0;i<24000;++i) live->samples[i]=live->samples[i*live->samples.size()/24000];
+        live->samples.resize(24000);
+    }
+    LOG_INFO_FMT("[LiveActors] frame={} tracks={} matched={} samples={}",
+                 packet.frame_id,tracks.size(),matched.size(),live->samples.size());
+    return live;
+}
 
 class FreeView final : public core::Node {
 public:
@@ -200,6 +248,7 @@ public:
             scene->points = packet->points;
             scene->dense = packet->dense;
             scene->surfaces = packet->surfaces;
+            if(initial_.live_actors) scene->actors=liveActors(*initial_.native_scene,*packet);
             scene->sample_time=packet->sample_time;
             scene->dispatch_time=packet->dispatch_time;
             scene->build_start=packet->build_start;

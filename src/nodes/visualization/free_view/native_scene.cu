@@ -88,7 +88,7 @@ struct Articulation {
 __global__ void project(MeshView m,int count,const Geometry* geometry,const unsigned* ids,
                         const Pose* poses,const Pose* adjacent,float fraction,
                         const float3* sh,int coeffs,Footprint* screen,
-                        Bounds* bins,uint64_t* counts,bool adaptive,Articulation motion) {
+                        Bounds* bins,uint64_t* counts,bool adaptive,Articulation motion,bool lod) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count) return;
     counts[i]=0;
@@ -126,6 +126,9 @@ __global__ void project(MeshView m,int count,const Geometry* geometry,const unsi
         // Drop weak, subpixel contributions before expanding the tile list.
         if(opacity<(1+2*sat(1-area*4))/255.f) return;
     }
+    // Evaluate lower-order SH and drop weak subpixel splats only in distant static pages.
+    const bool coarse=lod && !ids[i] && d>38 && xx+yy<4;
+    if(coarse && opacity<.08f) return;
     const float extent=fminf(3.33f,sqrtf(2*logf(255*opacity)));
     const float rx=ceilf(extent*sqrtf(xx)),ry=ceilf(extent*sqrtf(yy));
     if(!(u+rx>0 && v+ry>0 && u-rx<m.width && v-ry<m.height)) return;
@@ -133,7 +136,7 @@ __global__ void project(MeshView m,int count,const Geometry* geometry,const unsi
                     int(ceilf(fminf(m.width,u+rx)/tile)),int(ceilf(fminf(m.height,v+ry)/tile))};
     bins[i]=b;
     counts[i]=(b.right-b.left)*(b.bottom-b.top);
-    screen[i]={u,v,d,yy/det,-xy/det,xx/det,opacity,color(sh+i*coeffs,coeffs,x,y,z)};
+    screen[i]={u,v,d,yy/det,-xy/det,xx/det,opacity,color(sh+i*coeffs,coarse ? 4 : coeffs,x,y,z)};
 }
 
 // Sorting the combined tile/depth key puts each tile in front-to-back order.
@@ -264,9 +267,12 @@ template<class T> struct Buffer {
     }
 };
 
+#include "native_pages.cuh"
+
 class Renderer final : public NativeScene {
     std::vector<uint64_t> times;
     unsigned count,tracks,coeffs;
+    StaticPages pages;
     Buffer<unsigned> ids,indices[2];
     Buffer<Geometry> geometry;
     Buffer<Pose> poses;
@@ -290,7 +296,7 @@ class Renderer final : public NativeScene {
     unsigned motionCount=0;
     std::vector<unsigned char> types;
 
-    void loadMotion(const std::string& path,const std::vector<unsigned>& labels) {
+    void loadMotion(const std::string& path,const std::vector<unsigned>& labels,bool paged) {
         std::ifstream file(path,std::ios::binary|std::ios::ate);
         file.exceptions(std::ios::badbit|std::ios::failbit);
         const auto size=uint64_t(file.tellg());
@@ -317,8 +323,9 @@ class Renderer final : public NativeScene {
                 throw std::runtime_error("Invalid articulation layer or row");
             index[row]=i;
         }
-        motionIndex.reserve(count);
-        check(cudaMemcpy(motionIndex.ptr,index.data(),count*4,cudaMemcpyHostToDevice));
+        const auto first=paged ? std::count(labels.begin(),labels.end(),0u) : 0;
+        motionIndex.reserve(count-first);
+        check(cudaMemcpy(motionIndex.ptr,index.data()+first,(count-first)*4,cudaMemcpyHostToDevice));
         displacements.read(file,cells);
     }
 
@@ -380,8 +387,7 @@ public:
         if(*std::max_element(labels.begin(),labels.end())>=tracks ||
            std::adjacent_find(times.begin(),times.end(),std::greater_equal<uint64_t>())!=times.end())
             throw std::runtime_error("Invalid RVGS instance or time index");
-        ids.reserve(count);
-        check(cudaMemcpy(ids.ptr,labels.data(),count*4,cudaMemcpyHostToDevice));
+
         if(layered) {
             types.resize(tracks);
             file.read(reinterpret_cast<char*>(types.data()),tracks);
@@ -412,10 +418,15 @@ public:
             }
             check(cudaMemcpy(poses.ptr+start,batch.data(),n*sizeof(Pose),cudaMemcpyHostToDevice));
         }
-        if(!options.motion.empty()) loadMotion(options.motion,labels);
+        if(!options.motion.empty()) loadMotion(options.motion,labels,options.static_budget!=0);
         if(!options.environment.empty()) loadEnvironment(options.environment);
-        geometry.read(file,count);
-        sh.read(file,count*coeffs);
+        if(options.static_budget) count=pages.init(file,labels,coeffs,options.static_budget,ids,geometry,sh);
+        else {
+            ids.reserve(count);
+            check(cudaMemcpy(ids.ptr,labels.data(),count*4,cudaMemcpyHostToDevice));
+            geometry.read(file,count);
+            sh.read(file,count*coeffs);
+        }
         screen.reserve(count); bins.reserve(count); ends.reserve(count);
         // Trigger lazy CUDA module loading before the playback clock starts.
         cudaFuncAttributes attr{};
@@ -510,22 +521,23 @@ public:
             const auto next=adjacent ? size_t(adjacent-poses.ptr)/tracks : frame;
             motion={motionIndex.ptr,displacements.ptr+frame*motionCount,displacements.ptr+next*motionCount};
         }
-        const int blocks=(count+255)/256;
-        project<<<blocks,256,0,stream>>>(m,count,geometry.ptr,ids.ptr,poses.ptr+frame*tracks,
-            adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr,quality>=77,motion);
+        const auto active=pages.enabled() ? pages.select(m,geometry.ptr,sh.ptr,stream) : count;
+        const int blocks=(active+255)/256;
+        project<<<blocks,256,0,stream>>>(m,active,geometry.ptr,ids.ptr,poses.ptr+frame*tracks,
+            adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr,quality>=77,motion,pages.enabled());
         size_t bytes=0;
-        check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ends.ptr,ends.ptr,int(count),stream));
+        check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ends.ptr,ends.ptr,int(active),stream));
         scratch.reserve(bytes);
-        check(cub::DeviceScan::InclusiveSum(scratch.ptr,bytes,ends.ptr,ends.ptr,int(count),stream));
+        check(cub::DeviceScan::InclusiveSum(scratch.ptr,bytes,ends.ptr,ends.ptr,int(active),stream));
         uint64_t entries=0;
-        check(cudaMemcpyAsync(&entries,ends.ptr+count-1,sizeof(entries),cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(&entries,ends.ptr+active-1,sizeof(entries),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));
         if(entries>32000000) throw std::runtime_error("Native scene tile workspace exceeded");
         check(cudaMemsetAsync(spans.ptr,0,tiles*sizeof(int2),stream));
         if(entries) {
             for(auto& buffer:keys) buffer.reserve(entries+entries/8);
             for(auto& buffer:indices) buffer.reserve(entries+entries/8);
-            emit<<<blocks,256,0,stream>>>(count,grid.x,screen.ptr,bins.ptr,ends.ptr,keys[0].ptr,indices[0].ptr);
+            emit<<<blocks,256,0,stream>>>(active,grid.x,screen.ptr,bins.ptr,ends.ptr,keys[0].ptr,indices[0].ptr);
             auto sort=[&](void* temp) {
                 check(cub::DeviceRadixSort::SortPairs(temp,bytes,keys[0].ptr,keys[1].ptr,
                     indices[0].ptr,indices[1].ptr,int(entries),0,48,stream));

@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
                         help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
     parser.add_argument("--articulation", type=Path, help="Baked nonrigid actor offsets")
+    parser.add_argument("--static-budget", type=int, help="GPU static page budget, rounded down to 4096")
     parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
@@ -184,6 +185,10 @@ def main():
             m["native_context_only"]=True
             for key in ("gaussian_network", "dense_splat_budget", "dense_keyframes", "vehicle_texture_frames"):
                 m.pop(key, None)
+    if args.static_budget is not None:
+        if not args.gaussian_scene or not 4096<=args.static_budget<=10000000:
+            parser.error("--static-budget requires RVGS and 4096..10000000 splats")
+        v["view3d_static_budget"]=args.static_budget
     if args.articulation:
         if not args.gaussian_refine or not args.articulation.is_file():
             parser.error("--articulation requires native refinement and a motion file")

@@ -78,6 +78,11 @@ class Recording:
         idx = torch.cat(selected)
         if not len(idx):
             return 0
+        self.split_rows(cloud, idx, torch.arange(len(self.ids), device=idx.device))
+        return len(idx)
+
+    @torch.no_grad()
+    def split_rows(self, cloud, idx, keep):
         # The third eigenvector is the longest axis in the unpacked covariance.
         w, x, y, z = normalize(cloud.data[idx, 3:7]).unbind(1)
         axis = torch.stack((2*(x*z+w*y), 2*(y*z-w*x), 1-2*(x*x+y*y)), 1)
@@ -86,17 +91,20 @@ class Recording:
         alpha = 1-(1-cloud.data[idx, 10].sigmoid()).pow(.64)
         cloud.data[idx, 10] = torch.logit(alpha, eps=1.e-5)
         base = len(self.ids)
-        order = torch.cat((cloud.ids, cloud.ids[idx])).argsort(stable=True)
-        rows = torch.cat((torch.arange(base, device=idx.device), idx))[order]
+        source = torch.cat((keep, idx))
+        order = cloud.ids[source].argsort(stable=True)
+        rows = source[order]
         split = torch.zeros(base+len(idx), 3, device=idx.device)
         split[idx], split[base:] = -offset, offset
         for key in ('data', 'prior', 'ids', 'count', 'importance', 'first', 'second'):
             setattr(cloud, key, getattr(cloud, key)[rows])
-        cloud.data[:, :3] += split[order]
-        cloud.prior[:, :3] += split[order]
+        shifts = torch.cat((split[keep], split[base:]))[order]
+        cloud.data[:, :3] += shifts
+        cloud.prior[:, :3] += shifts
+        cloud.offset = int((cloud.ids == 0).sum())
         rows = rows.cpu().numpy()
         self.geom, self.sh, self.ids = self.geom[rows], self.sh[rows], self.ids[rows]
-        return len(idx)
+        return rows, shifts
 
     def save(self, path, cloud, *, static=False):
         # Preserve every byte outside the updated primitive rows, including the pose table.

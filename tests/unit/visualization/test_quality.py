@@ -17,7 +17,7 @@ try:
     from tools.reconstruction.export_native import export
     from tools.reconstruction.quality import Capture, Cloud, corrected, visible
     from tools.reconstruction.refine_actors import Recording
-    from tools.reconstruction.refine_static import frustum, gradient_loss, plane_anchors
+    from tools.reconstruction.refine_static import adapt_static, frustum, gradient_loss, plane_anchors
     from tools.reconstruction.scene import frame_model, place
     from tools.reconstruction.layers import exposure_pose, load_layers, move_returns, quaternion_poses
     from tools.nuscenes.prepare_continuous import actor_layer
@@ -146,6 +146,30 @@ class Quality(unittest.TestCase):
             static = Recording(static_path)
             np.testing.assert_array_equal(static.geom[1:], actor_geom)
             np.testing.assert_array_equal(static.sh[1:], actor_sh)
+
+    @patch('tools.reconstruction.quality.gpu', lambda a: torch.as_tensor(a, dtype=torch.float32))
+    def test_static_budget_keeps_actor_suffix_and_plane_reference(self):
+        model = Recording.__new__(Recording)
+        model.ids = np.array([0]*16+[1, 2])
+        model.geom = np.arange(18)
+        model.sh = np.arange(18)
+        data = torch.zeros(18, 23)
+        data[:, 3] = 1
+        data[:, 7:10] = np.log(.1)
+        data[2, 10] = -10
+        cloud = Cloud(data, torch.zeros(18, 6), torch.tensor(model.ids))
+        cloud.count[:16] = 6
+        cloud.importance[3:5] = torch.tensor([10., 4.])
+        planes = torch.tensor([[0., 0., 1., .03]]*16)
+        with self.assertRaises(ValueError):
+            adapt_static(model, cloud, planes, 15)
+        planes, stats = adapt_static(model, cloud, planes, 16)
+        self.assertEqual(stats, dict(split=1, pruned=1, final_static=16))
+        self.assertEqual(cloud.offset, 16)
+        self.assertEqual(model.geom[-2:].tolist(), [16, 17])
+        self.assertNotIn(2, model.geom)
+        self.assertEqual(list(model.geom).count(3), 2)
+        torch.testing.assert_close(planes[:, 3]+cloud.prior[:16, 2], torch.full((16,), .03))
 
     def test_native_scene_export_preserves_rotation_and_ids(self):
         model = {'xyz': torch.tensor([[1., 2., 3.]]), 'ids': torch.tensor([0]), 'timestamps_ns': [111],

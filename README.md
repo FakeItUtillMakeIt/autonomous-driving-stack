@@ -28,6 +28,10 @@
 
 [V8.4 至 V9.0 分层实景与在线建图](docs/visualization/layered_v90.md)支持远景和曝光拟合、行人及骑行目标形变、GPU 静态分块加载和在线跟踪驱动。无需预建高斯的模式可用 `--fast --incremental-map --online-balanced --perception` 运行，分层模式还可加载同一录制的 RVGS v2。两种模式都支持持久化和继续融合地图。
 
+[V9.1 语义 RGB 地图与高斯重建](docs/visualization/surface_v91.md)使用实测彩色点云增密现有静态层，导出标准 3DGS PLY、带远景的展示版及 C++ 分层模型。
+
+[V9.2 多视角补全建筑立面](docs/visualization/multiview_v92.md)使用相邻相机曝光估计深度，按跨帧一致性筛选建筑上部补点。复用 V8.3 模型，只优化新增高斯，可以跳过 V9.1 全场增密。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

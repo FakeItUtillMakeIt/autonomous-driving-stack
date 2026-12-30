@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -17,10 +18,15 @@ try:
     from tools.reconstruction.compare_quality import luma_ssim, paired
     from tools.reconstruction.dataset import observations
     from tools.reconstruction.export_native import export
+    from tools.reconstruction.multiview import (add_layer, camera_rays, consistent, neighbors,
+                                                 select_depth, sweep)
     from tools.reconstruction.quality import Capture, Cloud, corrected, visible
     from tools.reconstruction.refine_actors import Recording, Trajectory
     from tools.reconstruction.refine_static import adapt_static, frustum, gradient_loss, plane_anchors
+    from tools.reconstruction.refine_surface import SURFACE, augment, read_surface, select_points
     from tools.reconstruction.scene import frame_model, place
+    from tools.reconstruction.surface_backdrop import HEIGHT, WIDTH, shell_bins, shell_colors
+    from tools.visualization.export_global_map import write_ply_header
     from tools.reconstruction.layers import exposure_pose, load_layers, move_returns, quaternion_poses
     from tools.nuscenes.prepare_continuous import actor_layer
 except ModuleNotFoundError as error:
@@ -32,6 +38,107 @@ except ModuleNotFoundError as error:
 
 
 class Quality(unittest.TestCase):
+    def test_stereo_baselines_and_independent_depth_agreement(self):
+        eyes = np.zeros((8, 3))
+        eyes[:, 0] = [-5, -2.6, -1, 0, .1, .95, 2.62, 5]
+        self.assertEqual(neighbors(eyes, 3), [2, 1, 5, 6])
+        depth = np.full((2, 2), 10.)
+        xyz = np.array([[5, 5, 10], [5, 5, 13], [-.01, 0, 10], [2, 3, -1]])
+        hits = consistent([np.eye(3, 4)]*2, [depth, depth+.1], xyz)
+        np.testing.assert_array_equal(hits, [2, 0, 0, 0])
+
+    def test_stereo_depth_disallows_flat_ambiguous_and_boundary_matches(self):
+        inv = torch.linspace(.05, .15, 11)
+        curve = ((inv-.09)*10)**2
+        cost = torch.stack((curve, curve*0, curve, curve.flip(0)), dim=1)[:, None, :]
+        cost[9, 0, 2] = 0
+        cost[0, 0, 3] = -.01
+        depth = select_depth(cost, inv)
+        np.testing.assert_allclose(depth, [[1/.09, 0., 0., 0.]], rtol=1.e-5)
+
+    def test_stereo_plane_sweep_recovers_known_parallax(self):
+        k = torch.diag(torch.tensor([40., 40., 1.]))
+        rays = torch.tensor(camera_rays(k.numpy(), np.eye(4), 12, 40), dtype=torch.float32)
+        ref = torch.rand((3, 12, 40), generator=torch.Generator().manual_seed(42))
+        ref[2] = 1
+        sources = []
+        for shift in (-4, 4):
+            view = torch.eye(4)
+            view[0, 3] = shift/4
+            sources.append((k, view, ref.roll(shift, 2)))
+        inv = torch.linspace(.05, .15, 21)
+        depth = sweep(ref, sources, inv, rays, torch.zeros(3))
+        np.testing.assert_allclose(depth[:, 10:30].median().item(), 10., atol=.1)
+        ref[2] = 0
+        self.assertFalse(sweep(ref, sources, inv, rays, torch.zeros(3)).any())
+
+    def test_stereo_insertion_keeps_previous_geometry_and_instance_ids(self):
+        model = SimpleNamespace(ids=np.array([0, 3], dtype='<u4'),
+                                geom=np.ones((2, 10), np.float32), sh=np.ones((2, 9, 3), np.float32))
+        points = np.zeros((16, 8), np.float32)
+        points[:, :2] = np.indices((4, 4)).reshape(2, -1).T*.2
+        points[:, 7] = 2
+        self.assertEqual(add_layer(model, points), 1)
+        np.testing.assert_array_equal(model.ids, [0]*17+[3])
+        np.testing.assert_array_equal(model.geom[[0, -1]], np.ones((2, 10)))
+        np.testing.assert_array_equal(model.sh[[0, -1]], np.ones((2, 9, 3)))
+        self.assertTrue((model.geom[1:-1, 8] < model.geom[1:-1, 3]).all())
+
+    def test_background_projection_wraps_and_respects_camera_origin(self):
+        rays = np.array([[-1., 1.e-8, 0], [-1., -1.e-8, 0], [0., 0., -1.]])
+        bins, valid = shell_bins(rays, np.zeros(3), 180)
+        np.testing.assert_array_equal(valid, [True, True, False])
+        np.testing.assert_array_equal(bins % WIDTH, [WIDTH-1, 0])
+        translated, _ = shell_bins(rays, np.array([0, 10., 0]), 180)
+        self.assertNotEqual(translated[0], bins[0])
+        acc = np.zeros((HEIGHT*WIDTH, 4), np.float32)
+        acc[bins[0]] = [0., 4., 2., 4.]
+        rgb, mask = shell_colors(acc)
+        self.assertTrue(mask[bins[1]])
+        np.testing.assert_allclose(rgb[bins[1]], [0., 1., .5])
+        self.assertFalse(mask[bins[1]+WIDTH//2])
+
+    def test_surface_input_must_have_stored_rgb_and_exact_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'surface.ply'
+            data = np.zeros(3, SURFACE)
+            data['observations'] = 1
+            data['rgb_valid'] = [1, 0, 1]
+            with path.open('wb') as f:
+                write_ply_header(f, 3, 'property uchar label\nproperty float intensity\n'
+                                       'property uint observations\nproperty uchar rgb_valid\n')
+                data.tofile(f)
+            np.testing.assert_array_equal(read_surface(path), data)
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaises(ValueError):
+                read_surface(path)
+
+    def test_surface_seeds_exclude_unsupported_repeated_and_gray_points(self):
+        points = np.zeros(5, SURFACE)
+        points['xyz'][:, 0] = [0, .1, .2, .3, .8]
+        points['rgb_valid'] = [1, 0, 1, 1, 1]
+        background = np.zeros((1, 3))
+        samples = points['xyz'][:4]
+        chosen, d = select_points(points, background, samples, 10)
+        np.testing.assert_allclose(d, [.2, .3])
+        np.testing.assert_allclose(chosen['xyz'][:, 0], [.2, .3])
+        with self.assertRaises(ValueError):
+            select_points(points, background+5, samples, 10)
+
+    def test_surface_planes_preserve_actor_suffix_and_color_channels(self):
+        model = SimpleNamespace(ids=np.array([0, 1], dtype='<u4'),
+                                geom=np.ones((2, 10), np.float32), sh=np.ones((2, 9, 3), np.float32))
+        points = np.zeros(16, SURFACE)
+        points['xyz'][:, :2] = np.indices((4, 4)).reshape(2, -1).T*.1
+        points['rgb'] = [255, 64, 0]
+        augment(model, points, np.full(16, .1))
+        np.testing.assert_array_equal(model.ids, [0]*17+[1])
+        np.testing.assert_allclose(model.geom[[0, -1]], 1)
+        np.testing.assert_allclose(model.sh[[0, -1]], 1)
+        np.testing.assert_allclose(model.sh[1, 0]*.28209479+.5, [1, 64/255, 0], atol=1.e-6)
+        self.assertTrue((model.geom[1:-1, 8] < model.geom[1:-1, 3]).all())
+        self.assertTrue((model.geom[1:-1, 8] > 0).all())
+
     def test_smpl_local_rotations_propagate_from_parent_pivots(self):
         joints = np.zeros((24, 3))
         joints[:, 0] = np.arange(1, 25)

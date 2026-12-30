@@ -108,6 +108,75 @@ TEST(FreeView, LayeredSceneAppliesPitchToCentersAndCovariance) {
     EXPECT_LT(image(24,20)[0],5);
 }
 
+TEST(FreeView, PagedLiveActorsMatchOnceAndKeepMeasuredGeometry) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-live-pages.rvgs";
+    const std::string motion=path.string()+".motion";
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(data),sizeof(data)); };
+        out.write("RVGS0002",8);
+        const unsigned header[]={3,1,3,4},ids[]={0,1,2};
+        const uint64_t times[]={123};
+        const unsigned char types[]={0,2,2};
+        const float poses[]={0,0,0,1,0,0,0, 0,0,5,1,0,0,0, .4f,0,5,1,0,0,0};
+        const float geometry[]={0,0,9,.01,0,0,.01,0,.01,.98,
+                                0,0,0,.01,0,0,.01,0,.01,.98,
+                                0,0,0,.01,0,0,.01,0,.01,.98};
+        const float sh[36]={};
+        write(header); write(times); write(ids); write(types); write(poses); write(geometry); write(sh);
+    }
+    auto bake=[&](uint64_t time,unsigned row){
+        std::ofstream out(motion,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(&data),sizeof(data)); };
+        out.write("RVART001",8);
+        const unsigned dims[]={1,3,1};
+        const signed char offset[]={100,0,0};
+        write(dims); write(time); write(row); write(offset);
+    };
+    NativeOptions options;
+    options.live=true;
+    options.static_budget=4096;
+    options.motion=motion;
+    bake(124,1);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    bake(123,0);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    bake(123,1);
+    auto renderer=loadNativeScene(path.string(),options);
+    std::filesystem::remove(path);
+    std::filesystem::remove(motion);
+    EXPECT_THROW(renderer->match(0,124,{}),std::runtime_error);
+    LiveActors live;
+    live.shifts=renderer->match(0,123,{{0,0,5,0,4},{0,0,5,1,9},{3,0,5,1,11}});
+    ASSERT_EQ(live.shifts.size(),3);
+    EXPECT_EQ(live.shifts[1].track,9);
+    EXPECT_EQ(live.shifts[2].track,-1);
+    MeshView view{41,41,80,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat3b image(41,41);
+    cv::Mat1f depth(41,41);
+    NativeRefinement ref;
+    ref.live=&live;
+    auto draw=[&] {renderer->render(view,0,123,image.data,depth.ptr<float>(),false,nullptr,&ref);};
+    draw();
+    EXPECT_NEAR(depth(20,24),5,.01);
+    live.shifts=renderer->match(0,123,{});
+    draw();
+    EXPECT_NEAR(depth(20,20),9,.01);
+    EXPECT_GT(depth(20,24),1.e20f);
+    Points measured{{0,0,3,.08,255,0,0}};
+    ref.measured=&measured;
+    draw();
+    EXPECT_LT(depth(20,20),7);
+    EXPECT_GT(image(20,20)[2],image(20,20)[0]);
+    view.eye[0]=100;
+    draw();
+    EXPECT_GT(depth(20,20),1.e20f);
+    view.eye[0]=0;
+    draw();
+    EXPECT_LT(depth(20,20),7);
+}
+
 TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     if (!cudaAvailable()) GTEST_SKIP();
     const auto path=std::filesystem::temp_directory_path()/"test-free-view-native.rvgs";
@@ -1834,6 +1903,19 @@ TEST(FreeView, LocalMapPairsInEitherOrderAndRejectsWrongTime) {
     auto paired=overlay.pair(0,nullptr,map,160);
     ASSERT_TRUE(paired);
     EXPECT_EQ(paired->inset.size(),cv::Size(160,184));
+    LocalMap native;
+    native.native_incremental=true;
+    native.show_inset=false;
+    grid->surface_splats.push_back({1,2,3,.08,10,20,30});
+    auto capture=std::make_shared<Scene>(example());
+    capture->pose.timestamp_ns=100;
+    EXPECT_FALSE(native.pair(0,nullptr,map,160));
+    auto direct=native.pair(0,capture,nullptr,160);
+    ASSERT_TRUE(direct && direct->measured);
+    EXPECT_TRUE(direct->inset.empty());
+    grid->surface_splats.clear();
+    ASSERT_EQ(direct->measured->size(),1);
+    EXPECT_EQ(direct->measured->front().r,10);
     EXPECT_FALSE(overlay.pair(1,nullptr,map,160));
     EXPECT_TRUE(overlay.pair(1,scene,nullptr,160));
     map->timestamp_ns++;

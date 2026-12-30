@@ -155,6 +155,8 @@ public:
         perception_={};
         local_={};
         local_.measured_only=measured_only_;
+        local_.native_incremental=initial_.incremental;
+        local_.show_inset=initial_.show_inset;
         navigation_.reset();
         if (navigation_enabled_ && !navigation_route_.empty()) {
             navigation_=NavigationOverlay::load(

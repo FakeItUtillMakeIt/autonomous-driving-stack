@@ -140,7 +140,7 @@ __global__ void project(MeshView m,int count,const Geometry* geometry,const unsi
 }
 
 // Online RGB-D and rolling-map samples participate in the same depth sort as RVGS.
-__global__ void projectObserved(MeshView m,unsigned n,const Splat* points,
+__global__ void projectObserved(MeshView m,unsigned n,unsigned movers,const Splat* points,
                                 Footprint* screen,Bounds* bins,uint64_t* counts) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n) return;
@@ -150,7 +150,7 @@ __global__ void projectObserved(MeshView m,unsigned n,const Splat* points,
     const Bounds b={p.x0/tile,p.y0/tile,p.x1/tile+1,p.y1/tile+1};
     bins[i]=b;
     counts[i]=(b.right-b.left)*(b.bottom-b.top);
-    screen[i]={p.u+.5f,p.v+.5f,p.depth,p.xx,p.xy,p.yy,p.opacity,
+    screen[i]={p.u+.5f,p.v+.5f,p.depth,p.xx,p.xy,p.yy,i<movers ? p.opacity : .48f*p.opacity,
                {p.r/255.f,p.g/255.f,p.b/255.f}};
 }
 
@@ -600,17 +600,22 @@ public:
         }
         const unsigned baseCount=pages.enabled() ? pages.select(m,geometry.ptr,sh.ptr,stream) : count;
         const unsigned movers=live ? live->samples.size() : 0;
-        const unsigned extra=movers;
+        const auto* measured=refinement ? refinement->measured : nullptr;
+        if(measured && measured->size()>500000) throw std::runtime_error("Invalid rolling surface size");
+        const unsigned extra=movers+(measured ? measured->size() : 0);
         const unsigned active=baseCount+extra;
         if(extra) {
-            observed.reserve(24000);
-            screen.reserve(count+24000); bins.reserve(count+24000); ends.reserve(count+24000);
+            const auto capacity=24000u+(measured ? std::max<size_t>(65536,measured->size()) : 0);
+            observed.reserve(capacity);
+            screen.reserve(count+capacity); bins.reserve(count+capacity); ends.reserve(count+capacity);
             if(!refinement->upload_id || refinement->upload_id!=observedUpload) {
                 if(movers) check(cudaMemcpyAsync(observed.ptr,live->samples.data(),movers*sizeof(Splat),
                                                 cudaMemcpyHostToDevice,stream));
+                if(extra>movers) check(cudaMemcpyAsync(observed.ptr+movers,measured->data(),
+                                      (extra-movers)*sizeof(Splat),cudaMemcpyHostToDevice,stream));
                 observedUpload=refinement->upload_id;
             }
-            projectObserved<<<(extra+255)/256,256,0,stream>>>(m,extra,observed.ptr,
+            projectObserved<<<(extra+255)/256,256,0,stream>>>(m,extra,movers,observed.ptr,
                 screen.ptr+baseCount,bins.ptr+baseCount,ends.ptr+baseCount);
         }
         const int blocks=(active+255)/256;

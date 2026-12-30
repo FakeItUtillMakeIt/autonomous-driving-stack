@@ -3,6 +3,7 @@ import argparse
 import json
 import re
 import statistics
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -43,6 +44,8 @@ def main():
     parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
                         help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
     parser.add_argument("--articulation", type=Path, help="Baked nonrigid actor offsets")
+    parser.add_argument("--incremental-map", action="store_true",
+                        help="Persist measured RGB and occupancy tiles and render rolling surface splats")
     parser.add_argument("--live-actors", action="store_true", help="Drive RVGS v2 actors from current tracks")
     parser.add_argument("--static-budget", type=int, help="GPU static page budget, rounded down to 4096")
     parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
@@ -138,7 +141,7 @@ def main():
     if args.fast:
         if (args.native and version<40) or args.hd or args.depth518 or version<21:
             parser.error("--fast requires V2.1+ and 294 depth. --fast --native requires V4.")
-        removed={"static_cloud","rolling"}
+        removed=set() if args.incremental_map else {"static_cloud","rolling"}
         config["nodes"]=[n for n in config["nodes"] if n["id"] not in removed]
         config["edges"]=[e for e in config["edges"] if not removed.intersection((e["from"],e["to"]))]
         v.update(view3d_local_map=False,view3d_environment_height=360,view3d_delay_ms=195)
@@ -186,6 +189,13 @@ def main():
             m["native_context_only"]=True
             for key in ("gaussian_network", "dense_splat_budget", "dense_keyframes", "vehicle_texture_frames"):
                 m.pop(key, None)
+    if args.incremental_map:
+        if version<58 or (args.gaussian_scene and not (args.fast and args.gaussian_refine)):
+            parser.error("--incremental-map requires V5.8+, with --fast and refinement for RVGS")
+        # Keep the asynchronous writer even with the lightweight native renderer.
+        by_id["rolling"].update(surface_budget=32768, photometric_fit=False, photometric_cuda=False,
+                                photometric_keyframes=0, texture_keyframes=0)
+        v.update(view3d_local_map=True, view3d_incremental_splats=bool(args.gaussian_scene))
     if args.live_actors:
         if (args.gaussian_quality or 0)<76 or not m.get("use_tracks"):
             parser.error("--live-actors requires tracking and --gaussian-quality >=76")
@@ -224,6 +234,18 @@ def main():
             raise RuntimeError("Incomplete RVGS context or unexpected online decoder. Inspect "+str(dest/"run.log"))
     elif version>=20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
         raise RuntimeError("Missing Gaussian predictions. Inspect "+str(dest/"run.log"))
+    if args.incremental_map:
+        with sqlite3.connect((dest/"map.sqlite3").as_uri()+"?mode=ro", uri=True) as db:
+            counts = {name: db.execute("SELECT count(*) FROM "+name).fetchone()[0]
+                      for name in ("poses", "tiles", "geometry_tiles", "rgb_tiles")}
+        if counts["poses"]!=len(frames) or not all(counts.values()):
+            raise RuntimeError(f"Incomplete incremental map {counts}")
+        print("Global map", counts)
+    if args.live_actors:
+        matches = re.findall(r"\[LiveActors\] frame=(\d+) tracks=(\d+) matched=(\d+) samples=(\d+)", text)
+        if [int(row[0]) for row in matches] != [frame["frame_id"] for frame in frames]:
+            raise RuntimeError("Missing live actor update")
+        print("Live tracks, matches, RGB-D samples", [sum(map(int, col)) for col in list(zip(*matches))[1:]])
     if args.perception:
         received = list(map(int, re.findall(r"\[Perception\] frame=(\d+) occ=true", text)))
         if received != [frame["frame_id"] for frame in frames]:

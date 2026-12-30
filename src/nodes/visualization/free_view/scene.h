@@ -20,7 +20,7 @@ struct TemporalResolve;
 struct LiveActors;
 struct Scene {
     core::TemporalOccupancyPacket pose;
-    std::shared_ptr<const Points> points;
+    std::shared_ptr<const Points> points,measured;
     std::shared_ptr<const Points> dense;
     std::shared_ptr<const Points> reference;
     std::shared_ptr<const Perception> perception;

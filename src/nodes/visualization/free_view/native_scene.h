@@ -29,6 +29,7 @@ struct LiveActors {
 
 struct NativeRefinement {
     const LiveActors* live=nullptr;
+    const std::vector<Splat>* measured=nullptr;
     int64_t motion_ns=0;
     int quality=73;
     bool temporal=false,reset=false;

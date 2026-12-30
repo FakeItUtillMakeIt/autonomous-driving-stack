@@ -334,6 +334,10 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
             NativeRefinement refinement;
             if (camera.gaussian_refine) {
                 refinement.live=actors.get();
+                if(camera.incremental) {
+                    if(!measured) throw std::runtime_error("Missing paired rolling geometry");
+                    refinement.measured=measured.get();
+                }
                 refinement.motion_ns=motion_ns;
                 refinement.quality=camera.gaussian_quality;
                 refinement.temporal=camera.taa;

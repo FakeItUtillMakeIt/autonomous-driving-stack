@@ -88,6 +88,8 @@ public:
         if (ready.scene->reset_map) trail_.clear();
         ready.scene->texture_tiles = ready.map->snapshot->texture_tiles;
         const auto& anchors = ready.map->snapshot->surface_splats;
+        // Alias the immutable snapshot, never mix inferred mesh points into the measured layer.
+        ready.scene->measured=std::shared_ptr<const Points>(ready.map->snapshot,&anchors);
         const auto& reference = ready.map->snapshot->reference_splats;
         if (!reference.empty()) {
             auto points=std::make_shared<Points>(reference.begin(),reference.end());

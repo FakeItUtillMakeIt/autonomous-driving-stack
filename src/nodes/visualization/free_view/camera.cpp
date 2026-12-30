@@ -78,6 +78,10 @@ Camera::Camera(const nlohmann::json& j) {
     follow = j.value("view3d_follow_ego", mode!="world");
     rotating = j.value("view3d_auto_rotate", mode=="orbit");
     NativeOptions options;
+    incremental=j.value("view3d_incremental_splats",false);
+    if(incremental && (!gaussian_refine || !j.value("view3d_local_map",false) ||
+                       j.value("view3d_measured_only",false)))
+        throw std::invalid_argument("Incremental RVGS requires rolling geometry and native refinement");
     options.live=live_actors=j.value("view3d_live_actors",false);
     if(live_actors && (!gaussian_refine || gaussian_quality<76))
         throw std::invalid_argument("Live actors require native quality >= 76");

@@ -42,6 +42,7 @@ def main():
                         help="Blend depth-verified road observations and interpolate RVGS instance poses")
     parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
                         help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
+    parser.add_argument("--articulation", type=Path, help="Baked nonrigid actor offsets")
     parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
@@ -183,6 +184,10 @@ def main():
             m["native_context_only"]=True
             for key in ("gaussian_network", "dense_splat_budget", "dense_keyframes", "vehicle_texture_frames"):
                 m.pop(key, None)
+    if args.articulation:
+        if not args.gaussian_refine or not args.articulation.is_file():
+            parser.error("--articulation requires native refinement and a motion file")
+        v["view3d_articulation_file"]=str(args.articulation.resolve())
     if args.environment:
         if (args.gaussian_quality or 0)<76 or not args.environment.is_file():
             parser.error("--environment requires a fitted environment and --gaussian-quality >=76")

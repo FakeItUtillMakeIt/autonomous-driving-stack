@@ -79,17 +79,30 @@ __device__ Pose blendPose(Pose p,Pose q,float fraction) {
 
 #include "native_texture.cuh"
 
+struct Articulation {
+    const unsigned* indices;
+    const char3* from;
+    const char3* to;
+};
+
 __global__ void project(MeshView m,int count,const Geometry* geometry,const unsigned* ids,
                         const Pose* poses,const Pose* adjacent,float fraction,
                         const float3* sh,int coeffs,Footprint* screen,
-                        Bounds* bins,uint64_t* counts,bool adaptive) {
+                        Bounds* bins,uint64_t* counts,bool adaptive,Articulation motion) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count) return;
     counts[i]=0;
     Pose p=poses[ids[i]];
     if(p.w==0 && p.i==0 && p.j==0 && p.k==0) return;
     if (adjacent && ids[i]) p=blendPose(p,adjacent[ids[i]],fraction);
-    const Geometry g=geometry[i];
+    Geometry g=geometry[i];
+    if(ids[i] && motion.indices && motion.indices[i]!=~0u) {
+        const unsigned j=motion.indices[i];
+        const auto a=motion.from[j],b=motion.to[j];
+        g.x+=(a.x+fraction*(b.x-a.x))*.0025f;
+        g.y+=(a.y+fraction*(b.y-a.y))*.0025f;
+        g.z+=(a.z+fraction*(b.z-a.z))*.0025f;
+    }
     const float3 center=rotated(p,{g.x,g.y,g.z});
     const float x=p.x+center.x-m.eye[0], y=p.y+center.y-m.eye[1], z=p.z+center.z-m.eye[2];
     const auto* a=m.axes;
@@ -272,6 +285,43 @@ class Renderer final : public NativeScene {
     Buffer<uchar3> images;
     uint64_t uploaded=0;
     int uploadedWidth=0,uploadedHeight=0,uploadedCount=0;
+    Buffer<unsigned> motionIndex;
+    Buffer<char3> displacements;
+    unsigned motionCount=0;
+    std::vector<unsigned char> types;
+
+    void loadMotion(const std::string& path,const std::vector<unsigned>& labels) {
+        std::ifstream file(path,std::ios::binary|std::ios::ate);
+        file.exceptions(std::ios::badbit|std::ios::failbit);
+        const auto size=uint64_t(file.tellg());
+        file.seekg(0);
+        char magic[8];
+        unsigned dims[3];
+        file.read(magic,8);
+        file.read(reinterpret_cast<char*>(dims),sizeof(dims));
+        motionCount=dims[2];
+        const auto cells=times.size()*motionCount;
+        if(types.empty() || std::memcmp(magic,"RVART001",8) || dims[0]!=times.size() ||
+           dims[1]!=count || !motionCount || motionCount>count || cells>100000000 ||
+           size!=20+8*times.size()+4*motionCount+sizeof(char3)*cells)
+            throw std::runtime_error("Invalid articulation dimensions");
+        std::vector<uint64_t> clock(times.size());
+        file.read(reinterpret_cast<char*>(clock.data()),clock.size()*8);
+        if(clock!=times) throw std::runtime_error("Articulation capture mismatch");
+        std::vector<unsigned> rows(motionCount),index(count,~0u);
+        file.read(reinterpret_cast<char*>(rows.data()),rows.size()*4);
+        for(unsigned i=0;i<motionCount;++i) {
+            const auto row=rows[i];
+            if(row>=count || (i && row<=rows[i-1]) ||
+               (types[labels[row]]!=2 && types[labels[row]]!=3))
+                throw std::runtime_error("Invalid articulation layer or row");
+            index[row]=i;
+        }
+        motionIndex.reserve(count);
+        check(cudaMemcpy(motionIndex.ptr,index.data(),count*4,cudaMemcpyHostToDevice));
+        displacements.read(file,cells);
+    }
+
     Buffer<uchar4> roadTexels,environment;
     float gains[6][3]{};
     unsigned envWidth=0,envHeight=0,envStep=0;
@@ -333,7 +383,7 @@ public:
         ids.reserve(count);
         check(cudaMemcpy(ids.ptr,labels.data(),count*4,cudaMemcpyHostToDevice));
         if(layered) {
-            std::vector<unsigned char> types(tracks);
+            types.resize(tracks);
             file.read(reinterpret_cast<char*>(types.data()),tracks);
             if(types[0]!=0 || std::any_of(types.begin()+1,types.end(),[](auto t){return !t || t>4;}))
                 throw std::runtime_error("Invalid RVGS layer table");
@@ -362,6 +412,7 @@ public:
             }
             check(cudaMemcpy(poses.ptr+start,batch.data(),n*sizeof(Pose),cudaMemcpyHostToDevice));
         }
+        if(!options.motion.empty()) loadMotion(options.motion,labels);
         if(!options.environment.empty()) loadEnvironment(options.environment);
         geometry.read(file,count);
         sh.read(file,count*coeffs);
@@ -454,9 +505,14 @@ public:
                 std::copy_n(ref.inverse,9,road.inverse);
             }
         }
+        Articulation motion{};
+        if(motionCount) {
+            const auto next=adjacent ? size_t(adjacent-poses.ptr)/tracks : frame;
+            motion={motionIndex.ptr,displacements.ptr+frame*motionCount,displacements.ptr+next*motionCount};
+        }
         const int blocks=(count+255)/256;
         project<<<blocks,256,0,stream>>>(m,count,geometry.ptr,ids.ptr,poses.ptr+frame*tracks,
-            adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr,quality>=77);
+            adjacent,fraction,sh.ptr,coeffs,screen.ptr,bins.ptr,ends.ptr,quality>=77,motion);
         size_t bytes=0;
         check(cub::DeviceScan::InclusiveSum(nullptr,bytes,ends.ptr,ends.ptr,int(count),stream));
         scratch.reserve(bytes);

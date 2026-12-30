@@ -39,7 +39,7 @@ public:
 };
 
 struct NativeOptions {
-    std::string environment;
+    std::string environment,motion;
 };
 
 std::shared_ptr<NativeScene> loadNativeScene(const std::string& path,const NativeOptions& options={});

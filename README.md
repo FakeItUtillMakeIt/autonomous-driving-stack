@@ -26,6 +26,8 @@
 
 [V8.1 至 V8.3 分层高斯重建](docs/visualization/layered_v83.md)按曝光时间对齐动态目标，在静态高斯预算内增密，并联合拟合车辆外观与六自由度位姿。FreeView 兼容 RVGS v1 和 v2，回放脚本可用 `--perception` 叠加在线占用、跟踪和规划结果。
 
+[V8.4 至 V9.0 分层实景与在线建图](docs/visualization/layered_v90.md)支持远景和曝光拟合、行人及骑行目标形变、GPU 静态分块加载和在线跟踪驱动。无需预建高斯的模式可用 `--fast --incremental-map --online-balanced --perception` 运行，分层模式还可加载同一录制的 RVGS v2。两种模式都支持持久化和继续融合地图。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

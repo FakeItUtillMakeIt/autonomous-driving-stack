@@ -74,7 +74,9 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/visualization/test_navigation_render.py)
     add_test(NAME neural_scene
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/visualization/test_neural_scene.py)
-    set_tests_properties(neural_scene dynamic_metrics pose_graph surface_rgb navigation_render
+    add_test(NAME reconstruction_quality
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/unit/visualization/test_quality.py)
+    set_tests_properties(neural_scene reconstruction_quality dynamic_metrics pose_graph surface_rgb navigation_render
         PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 

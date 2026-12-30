@@ -74,6 +74,40 @@ TEST(FreeView, NativeExposureUsesOnlySharedStaticDepth) {
     EXPECT_FLOAT_EQ(nativeExposure(s)[0],1);
 }
 
+TEST(FreeView, LayeredSceneAppliesPitchToCentersAndCovariance) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-layered.rvgs";
+    auto writeScene=[&](float w,unsigned char layer){
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(data),sizeof(data)); };
+        out.write("RVGS0002",8);
+        const unsigned header[]={1,1,2,4};
+        const uint64_t times[]={123};
+        const unsigned ids[]={1};
+        const unsigned char types[]={0,layer};
+        // 90 degrees about Y. Local X becomes -Z and the long Z axis becomes X.
+        const float poses[]={0,0,0,1,0,0,0, 0,0,6,w,0,.70710678f,0};
+        const float geometry[]={1,0,0,.01,0,0,.01,0,.25,.95};
+        const float sh[12]={};
+        write(header); write(times); write(ids); write(types); write(poses); write(geometry); write(sh);
+        ASSERT_TRUE(out.good());
+    };
+    writeScene(1,1);
+    EXPECT_THROW(loadNativeScene(path.string()),std::runtime_error);
+    writeScene(.70710678f,7);
+    EXPECT_THROW(loadNativeScene(path.string()),std::runtime_error);
+    writeScene(.70710678f,1);
+    auto renderer=loadNativeScene(path.string());
+    std::filesystem::remove(path);
+    MeshView m{41,41,40,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat3b image(41,41);
+    cv::Mat1f depth(41,41);
+    renderer->render(m,0,123,image.data,depth.ptr<float>(),false,nullptr);
+    EXPECT_NEAR(depth(20,20),5,.001);
+    EXPECT_GT(image(20,24)[0],60);
+    EXPECT_LT(image(24,20)[0],5);
+}
+
 TEST(FreeView, NativeSceneDepthOrderMotionAndEmptyTiles) {
     if (!cudaAvailable()) GTEST_SKIP();
     const auto path=std::filesystem::temp_directory_path()/"test-free-view-native.rvgs";

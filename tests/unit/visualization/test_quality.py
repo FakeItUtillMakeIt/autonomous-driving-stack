@@ -12,11 +12,11 @@ try:
     import numpy as np
     import torch
 
-    from tools.reconstruction.compare_quality import paired
+    from tools.reconstruction.compare_quality import luma_ssim, paired
     from tools.reconstruction.dataset import observations
     from tools.reconstruction.export_native import export
     from tools.reconstruction.quality import Capture, Cloud, corrected, visible
-    from tools.reconstruction.refine_actors import Recording
+    from tools.reconstruction.refine_actors import Recording, Trajectory
     from tools.reconstruction.refine_static import adapt_static, frustum, gradient_loss, plane_anchors
     from tools.reconstruction.scene import frame_model, place
     from tools.reconstruction.layers import exposure_pose, load_layers, move_returns, quaternion_poses
@@ -170,6 +170,56 @@ class Quality(unittest.TestCase):
         self.assertNotIn(2, model.geom)
         self.assertEqual(list(model.geom).count(3), 2)
         torch.testing.assert_close(planes[:, 3]+cloud.prior[:16, 2], torch.full((16,), .03))
+
+    def test_full_image_score_counts_missing_regions(self):
+        frame = np.full((24, 32, 3), .5, np.float32)
+        self.assertAlmostEqual(luma_ssim(frame, frame), 1, places=5)
+        missing = frame.copy()
+        missing[:, :16] = 0
+        self.assertLess(luma_ssim(frame, missing), .6)
+
+    def test_rigid_correction_excludes_people_and_absent_vehicles(self):
+        times = [0, 100000000, 200000000]
+        track = Trajectory(times, 3, device='cpu')
+        poses = np.zeros((3, 3, 5), dtype=np.float32)
+        poses[:, :, 3] = 1
+        poses[2, 1, 3] = 0
+        reference = quaternion_poses(poses)
+        with torch.no_grad():
+            track.raw.fill_(.5)
+        adjusted, penalty = track.at(torch.tensor(reference[0, 1]), 1, times[0])
+        (adjusted.sum()+penalty).backward()
+        self.assertTrue(torch.isfinite(track.raw.grad).all())
+        self.assertGreater(float(track.raw.grad[1].abs().sum()), 0)
+        result, stats = track.bake(poses, np.array([0, 1, 2]))
+        self.assertEqual(stats['corrected'], 2)
+        self.assertGreater(result[0, 1, 4], 0)
+        np.testing.assert_array_equal(result[:, [0, 2]], reference[:, [0, 2]])
+        np.testing.assert_array_equal(result[2, 1], 0)
+        np.testing.assert_allclose(np.linalg.norm(result[:2, 1, 3:], axis=1), 1, atol=1e-6)
+
+    @patch('tools.reconstruction.quality.gpu', lambda a: torch.as_tensor(a, dtype=torch.float32))
+    def test_rvgs_v2_round_trip_and_invalid_pose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'v2.rvgs'
+            header = struct.pack('<8s4IQ2I3B', b'RVGS0002', 2, 1, 3, 4, 111, 0, 1, 0, 1, 2)
+            poses = np.array([[0, 0, 0, 1, 0, 0, 0], [1, 2, 3, .8, .6, 0, 0], [0]*7], '<f4')
+            body = np.zeros((2, 22), '<f4').tobytes()
+            path.write_bytes(header+poses.tobytes()+body)
+            model = Recording(path)
+            data = torch.zeros(2, 23)
+            data[:, 3] = 1
+            cloud = Cloud(data, torch.zeros(2, 6), torch.tensor([0, 1]))
+            cloud.count[1] = 1
+            dst = path.with_name('new.rvgs')
+            model.save(dst, cloud)
+            saved = Recording(dst)
+            np.testing.assert_array_equal(saved.poses[0], poses)
+            np.testing.assert_array_equal(saved.layers, [0, 1, 2])
+            poses[1, 3] = .1
+            path.write_bytes(header+poses.tobytes()+body)
+            with self.assertRaises(ValueError):
+                Recording(path)
 
     def test_native_scene_export_preserves_rotation_and_ids(self):
         model = {'xyz': torch.tensor([[1., 2., 3.]]), 'ids': torch.tensor([0]), 'timestamps_ns': [111],

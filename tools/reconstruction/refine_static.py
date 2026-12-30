@@ -1,4 +1,4 @@
-"""V8.0 offline RVGS background refinement with measured planes and RGB gradients."""
+"""Offline RVGS background refinement with measured planes and RGB gradients."""
 import argparse
 import json
 import time
@@ -155,6 +155,7 @@ def main():
     cv2.setNumThreads(1)
     start = time.perf_counter()
     model = Recording(args.model)
+    model.check_holdout(args.holdout)
     frames = json.loads((args.scene/'cameras.json').read_text())['frames']
     if [f['lidar_timestamp']*1000 for f in frames] != model.times.tolist():
         raise ValueError('RVGS timestamps and capture must match')

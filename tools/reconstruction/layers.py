@@ -78,3 +78,13 @@ def object_table(boxes, count):
     for tid, x, y, z, _, _, _, yaw in boxes:
         table[tid+1] = [x, y, z, np.cos(yaw), np.sin(yaw)]
     return table
+
+
+def validate_layers(layers, poses):
+    if (layers[0] != 0 or (layers[1:] == 0).any() or (layers >= len(LAYER_NAMES)).any()
+            or not np.isfinite(poses).all()):
+        raise ValueError('Invalid RVGS layers or poses')
+    norms = np.linalg.norm(poses[..., 3:], axis=-1)
+    if (np.any((norms != 0) & (np.abs(norms-1) > 1.e-4)) or
+            not np.all(poses[:, 0] == [0, 0, 0, 1, 0, 0, 0])):
+        raise ValueError('Expected unit or absent quaternions and fixed background')

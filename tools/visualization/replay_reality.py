@@ -35,7 +35,7 @@ def main():
     parser.add_argument("--dump-cameras", action="store_true")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--layers", type=Path, help="Matched neural scene layers")
-    source.add_argument("--gaussian-scene", type=Path, help="Native V7.2 RVGS scene for this recording")
+    source.add_argument("--gaussian-scene", type=Path, help="Native RVGS v1/v2 scene for this recording")
     parser.add_argument("--gaussian-background", choices=("distant", "black", "online"),
                         help="Fill unobserved regions with distant camera rays (default), black or online RGB")
     parser.add_argument("--gaussian-refine", action="store_true",
@@ -46,6 +46,8 @@ def main():
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
     parser.add_argument("--temporal-covariance", action="store_true")
     parser.add_argument("--interactive", action="store_true", help="Open the native viewer, V toggles virtual view")
+    parser.add_argument("--perception", action="store_true",
+                        help="Overlay live occupancy, tracks and planning on the rendered scene")
     parser.add_argument("--virtual", action="store_true")
     args = parser.parse_args()
     if args.gaussian_quality is not None:
@@ -184,6 +186,8 @@ def main():
         v["view3d_azimuth"]=args.azimuth
     if args.orbit_dps is not None:
         v.update(view3d_auto_rotate=True, view3d_orbit_dps=args.orbit_dps)
+    if args.perception:
+        v.update(view3d_perception=True, view3d_path_only=False)
     if args.virtual:
         v.update(view3d_virtual=True, view3d_perception=True)
     (dest/"run.json").write_text(json.dumps(config,indent=2)+"\n")
@@ -200,6 +204,11 @@ def main():
             raise RuntimeError("Incomplete RVGS context or unexpected online decoder. Inspect "+str(dest/"run.log"))
     elif version>=20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
         raise RuntimeError("Missing Gaussian predictions. Inspect "+str(dest/"run.log"))
+    if args.perception:
+        received = list(map(int, re.findall(r"\[Perception\] frame=(\d+) occ=true", text)))
+        if received != [frame["frame_id"] for frame in frames]:
+            raise RuntimeError("Incomplete occupancy overlay. Inspect "+str(dest/"run.log"))
+        print(f"Occupancy {len(received)}/{len(frames)}")
     for line in text.splitlines():
         if "[FreeView] maps=" in line:
             print(line)

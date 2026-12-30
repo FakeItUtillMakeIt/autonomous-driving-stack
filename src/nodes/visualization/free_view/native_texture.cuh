@@ -41,9 +41,9 @@ __device__ bool projectCamera(const NativeCamera& c,float3 v,int w,int h,float& 
 // Reproject a point from its displayed object pose back to the selected
 // sensor snapshot. Static points are already in the world frame.
 __device__ float3 observationPoint(float3 p,const Pose& current,const Pose& displayed) {
-    const float x=p.x-displayed.x,y=p.y-displayed.y;
-    const float a=displayed.c*x+displayed.s*y,b=displayed.c*y-displayed.s*x;
-    return {current.x+current.c*a-current.s*b,current.y+current.s*a+current.c*b,p.z+current.z-displayed.z};
+    const auto local=rotated(displayed,{p.x-displayed.x,p.y-displayed.y,p.z-displayed.z},-1.f);
+    const auto delta=rotated(current,local);
+    return {current.x+delta.x,current.y+delta.y,current.z+delta.z};
 }
 
 // Inverse depth is affine on a plane. Estimate its centre from symmetric

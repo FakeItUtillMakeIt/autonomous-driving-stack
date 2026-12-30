@@ -11,11 +11,13 @@ import torch
 if __package__:
     from .dataset import camera_matrices, observations
     from .scene import evaluate_view, frame_model, gpu, render
+    from .layers import exposure_pose, quaternion_poses
     from .quality import unpack
     from .refine_actors import Recording
 else:
     from dataset import camera_matrices, observations
     from scene import evaluate_view, frame_model, gpu, render
+    from layers import exposure_pose, quaternion_poses
     from quality import unpack
     from refine_actors import Recording
 
@@ -25,10 +27,8 @@ def load(path, timestamps, stride):
         model = Recording(path)
         if model.times.tolist() != timestamps:
             raise ValueError('Capture timestamps differ')
-        # RVGS0001 has no holdout field. Check the fit report when present.
-        report = path.parent/'metrics.json'
-        if report.is_file() and json.loads(report.read_text()).get('holdout', stride) != stride:
-            raise ValueError('Different holdout partitions')
+        # RVGS files have no holdout field. Check the fit report when present.
+        model.check_holdout(stride)
         cloud = model.cloud()
         params = unpack(cloud.data)
         params.update(ids=cloud.ids, replay=gpu(model.poses), label=f'RVGS / {path.stem}')
@@ -90,6 +90,43 @@ def paired(models, views, actor_stride=None):
     return result
 
 
+def luma_ssim(a, b):
+    """11x11 Gaussian SSIM on [0,1] luma, excluding the filter border."""
+    def blur(img):
+        return cv2.GaussianBlur(img, (11, 11), 1.5)[5:-5, 5:-5]
+    x, y = (cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) for image in (a, b))
+    mx, my = blur(x), blur(y)
+    c1, c2 = .01**2, .03**2
+    lum = (2*mx*my+c1)/(mx*mx+my*my+c1)
+    structure = (2*(blur(x*y)-mx*my)+c2)/(blur(x*x)+blur(y*y)-mx*mx-my*my+c2)
+    return float((lum*structure).mean())
+
+
+@torch.no_grad()
+def full_image(models, views, frames, stride):
+    """Score complete RGB images, including unobserved sky and actor silhouettes."""
+    times = [f['lidar_timestamp']*1000 for f in frames]
+    result = dict(views=len(views))
+    for key, model in zip(('reference', 'candidate'), models):
+        poses = quaternion_poses(model['replay'].cpu().numpy()) if 'replay' in model else None
+        stats = []
+        for i, (k, view, image, _, _) in enumerate(views):
+            current = model
+            if poses is not None:
+                index = (1+i//6)*stride-1
+                camera = frames[index]['cameras'][i % 6]
+                table = exposure_pose(times, poses, index, camera['timestamp'])
+                current = frame_model(dict(model, replay=gpu(table)[None]), 0)
+            rgb, _, alpha = render(current, k, view, image.shape[1], image.shape[0])
+            actual = rgb.clamp(0, 1).cpu().numpy()
+            target = image.astype(np.float32)/255
+            stats.append((np.square(actual-target).mean(), luma_ssim(actual, target),
+                          float((alpha > .7).float().mean())))
+        mse, ssim, coverage = np.mean(stats, axis=0)
+        result[key] = dict(psnr_db=-10*math.log10(max(mse, 1.e-12)), luma_ssim=ssim, coverage=coverage)
+    return result
+
+
 @torch.no_grad()
 def detail_sheet(scene, frame, index, models, output):
     """Show three 1:1 patches with identical content and no image resampling."""
@@ -127,6 +164,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--scales', type=int, nargs='+', choices=(1, 2, 4), default=[4, 2, 1])
     parser.add_argument('--detail-frame', type=int, help='Also save 1:1 held-out crops next to the report')
+    parser.add_argument('--full-image', action='store_true', help='Score all pixels at each exposure time')
     parser.add_argument('--actors', action='store_true', help='Also score moving LiDAR returns at each scale')
     parser.add_argument('--holdout', type=int, default=10,
                         help='Match the original split. RVGS files alone lack training split metadata.')
@@ -150,6 +188,9 @@ def main():
         key = f'{1600//scale}x{900//scale}'
         report[key] = paired(models, test)
         print(key, report[key], flush=True)
+        if args.full_image:
+            report['full_'+key] = full_image(models, test, frames, args.holdout)
+            print('full_'+key, report['full_'+key], flush=True)
         del test
         if args.actors:
             _, _, test = observations(args.scene, scale, None, args.holdout, held_only=True, actors_only=True)

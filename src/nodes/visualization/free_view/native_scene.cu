@@ -3,6 +3,7 @@
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_radix_sort.cuh>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -13,7 +14,7 @@ namespace lidar_core::nodes::view {
 namespace {
 constexpr int tile=16;
 struct Geometry { float x,y,z,xx,xy,xz,yy,yz,zz,opacity; };
-struct Pose { float x,y,z,c,s; };
+struct Pose { float x,y,z,w,i,j,k; };
 struct Footprint { float u,v,z,xx,xy,yy,opacity; float3 rgb; };
 struct Road {
     const uchar4* texels;
@@ -21,7 +22,7 @@ struct Road {
     float inverse[9];
 };
 struct Bounds { int left,top,right,bottom; };
-static_assert(sizeof(Geometry)==40 && sizeof(Pose)==20 && sizeof(float3)==12);
+static_assert(sizeof(Geometry)==40 && sizeof(Pose)==28 && sizeof(float3)==12);
 
 __device__ float bilinear(const Geometry& g,float3 a,float3 b) {
     return a.x*(g.xx*b.x+g.xy*b.y+g.xz*b.z)+a.y*(g.xy*b.x+g.yy*b.y+g.yz*b.z)
@@ -46,21 +47,32 @@ __device__ float3 color(const float3* sh,int n,float x,float y,float z) {
     return {fmaxf(rgb.x,0.f),fmaxf(rgb.y,0.f),fmaxf(rgb.z,0.f)};
 }
 
+__device__ float3 rotated(const Pose& p,float3 v,float direction=1.f) {
+    const float a=2*(p.j*v.z-p.k*v.y),b=2*(p.k*v.x-p.i*v.z),c=2*(p.i*v.y-p.j*v.x);
+    const float w=direction*p.w;
+    return {v.x+w*a+p.j*c-p.k*b,v.y+w*b+p.k*a-p.i*c,v.z+w*c+p.i*b-p.j*a};
+}
+
 // Pull the two rows of the pinhole Jacobian into the instance's local frame.
 __device__ float3 jacobian(const float* axis,const float* forward,float ratio,float scale,Pose p) {
-    const float a=(axis[0]-ratio*forward[0])*scale,b=(axis[1]-ratio*forward[1])*scale;
-    return {p.c*a+p.s*b,p.c*b-p.s*a,(axis[2]-ratio*forward[2])*scale};
+    return rotated(p,{(axis[0]-ratio*forward[0])*scale,(axis[1]-ratio*forward[1])*scale,
+                      (axis[2]-ratio*forward[2])*scale},-1.f);
 }
 
 __device__ Pose blendPose(Pose p,Pose q,float fraction) {
-    if (p.c*q.c+p.s*q.s>.5f) {
+    const float dot=p.w*q.w+p.i*q.i+p.j*q.j+p.k*q.k;
+    // Exclude missing observations and jumps exceeding 60 degrees.
+    if (fabsf(dot)>.8660254f) {
         p.x+=fraction*(q.x-p.x);
         p.y+=fraction*(q.y-p.y);
         p.z+=fraction*(q.z-p.z);
-        p.c+=fraction*(q.c-p.c);
-        p.s+=fraction*(q.s-p.s);
-        const float scale=rsqrtf(p.c*p.c+p.s*p.s);
-        p.c*=scale; p.s*=scale;
+        const float f=copysignf(fraction,dot);
+        p.w=(1-fraction)*p.w+f*q.w;
+        p.i=(1-fraction)*p.i+f*q.i;
+        p.j=(1-fraction)*p.j+f*q.j;
+        p.k=(1-fraction)*p.k+f*q.k;
+        const float scale=rsqrtf(p.w*p.w+p.i*p.i+p.j*p.j+p.k*p.k);
+        p.w*=scale; p.i*=scale; p.j*=scale; p.k*=scale;
     }
     return p;
 }
@@ -75,10 +87,11 @@ __global__ void project(MeshView m,int count,const Geometry* geometry,const unsi
     if(i>=count) return;
     counts[i]=0;
     Pose p=poses[ids[i]];
-    if(p.c==0 && p.s==0) return;
+    if(p.w==0 && p.i==0 && p.j==0 && p.k==0) return;
     if (adjacent && ids[i]) p=blendPose(p,adjacent[ids[i]],fraction);
     const Geometry g=geometry[i];
-    const float x=p.x+p.c*g.x-p.s*g.y-m.eye[0], y=p.y+p.s*g.x+p.c*g.y-m.eye[1], z=p.z+g.z-m.eye[2];
+    const float3 center=rotated(p,{g.x,g.y,g.z});
+    const float x=p.x+center.x-m.eye[0], y=p.y+center.y-m.eye[1], z=p.z+center.z-m.eye[2];
     const auto* a=m.axes;
     const float d=x*a[6]+y*a[7]+z*a[8];
     if(!(d>.4f && d<fminf(65.f,m.far_plane)) || g.opacity<1.f/255) return;
@@ -277,9 +290,11 @@ public:
         file.read(reinterpret_cast<char*>(dims),sizeof(dims));
         count=dims[0]; tracks=dims[2]; coeffs=dims[3];
         const uint64_t frames=dims[1];
-        if(memcmp(magic,"RVGS0001",8) || !count || count>10000000 || !frames || frames>1000000 ||
+        const bool layered=std::memcmp(magic,"RVGS0002",8)==0;
+        const uint64_t poseSize=layered ? sizeof(Pose) : 5*sizeof(float);
+        if((!layered && std::memcmp(magic,"RVGS0001",8)) || !count || count>10000000 || !frames || frames>1000000 ||
            !tracks || frames*tracks>20000000 || (coeffs!=4 && coeffs!=9 && coeffs!=16) ||
-           size!=24+frames*(8+tracks*sizeof(Pose))+count*(4+sizeof(Geometry)+coeffs*sizeof(float3)))
+           size!=24+(layered ? tracks : 0)+frames*(8+tracks*poseSize)+count*(4+sizeof(Geometry)+coeffs*sizeof(float3)))
             throw std::runtime_error("Invalid RVGS header or file size");
         times.resize(frames);
         file.read(reinterpret_cast<char*>(times.data()),frames*8);
@@ -290,7 +305,36 @@ public:
             throw std::runtime_error("Invalid RVGS instance or time index");
         ids.reserve(count);
         check(cudaMemcpy(ids.ptr,labels.data(),count*4,cudaMemcpyHostToDevice));
-        poses.read(file,frames*tracks);
+        if(layered) {
+            std::vector<unsigned char> types(tracks);
+            file.read(reinterpret_cast<char*>(types.data()),tracks);
+            if(types[0]!=0 || std::any_of(types.begin()+1,types.end(),[](auto t){return !t || t>4;}))
+                throw std::runtime_error("Invalid RVGS layer table");
+        }
+        // Convert yaw-only scenes once. Bound host memory even for long recordings.
+        const size_t total=frames*tracks;
+        poses.reserve(total);
+        std::vector<Pose> batch(std::min<size_t>(total,65536));
+        std::vector<float> legacy(layered ? 0 : batch.size()*5);
+        for(size_t start=0;start<total;start+=batch.size()) {
+            const auto n=std::min(batch.size(),total-start);
+            if(layered) file.read(reinterpret_cast<char*>(batch.data()),n*sizeof(Pose));
+            else file.read(reinterpret_cast<char*>(legacy.data()),n*poseSize);
+            for(size_t i=0;i<n;++i) {
+                auto& p=batch[i];
+                if(!layered) {
+                    const auto* v=legacy.data()+5*i;
+                    const float angle=.5f*std::atan2(v[4],v[3]);
+                    p={v[0],v[1],v[2],v[3] || v[4] ? std::cos(angle) : 0.f,0,0,std::sin(angle)};
+                }
+                const float norm=p.w*p.w+p.i*p.i+p.j*p.j+p.k*p.k;
+                if(!std::isfinite(norm) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+                   (norm!=0 && std::abs(norm-1)>.00021f) ||
+                   (layered && (start+i)%tracks==0 && (p.x || p.y || p.z || p.w!=1 || p.i || p.j || p.k)))
+                    throw std::runtime_error("Invalid RVGS rigid transform");
+            }
+            check(cudaMemcpy(poses.ptr+start,batch.data(),n*sizeof(Pose),cudaMemcpyHostToDevice));
+        }
         geometry.read(file,count);
         sh.read(file,count*coeffs);
         screen.reserve(count); bins.reserve(count); ends.reserve(count);

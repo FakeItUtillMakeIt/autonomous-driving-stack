@@ -133,7 +133,7 @@ nodes['free_view_visualizer'].update(view3d_device='cuda', video_path_3d=str(arg
 (args.work/'config.json').write_text(json.dumps(config))
 PY
 if [[ -d "$work/../data/replay/vision" ]]; then
-    app="$PWD/lidar_app"
+    app="$PWD/driving_app"
     headless="$PWD/../config/planning/pipeline_vision_planning.json"
     cd "$work"
     timeout 60 "$app" --config "$headless" > "$work/headless.log" 2>&1 ||
@@ -141,9 +141,9 @@ if [[ -d "$work/../data/replay/vision" ]]; then
     [[ $(grep -c 'Generated trajectory: .*costmap_used=true' "$work/headless.log") -eq 40 ]]
     command=("$app" --async)
 elif [[ -f "$work/fusion" ]]; then
-    command=(./lidar_app --async)
+    command=(./driving_app --async)
 else
-    command=(./lidar_app)
+    command=(./driving_app)
 fi
 timeout 90 "${command[@]}" --config "$work/config.json" > "$work/log" 2>&1 ||
     { tail -30 "$work/log"; exit 1; }

@@ -96,7 +96,7 @@ cmake --build build --target navigation_sim -j4
 
 ## 融合占用与动态目标回放
 
-在 `spacetime_planner.params` 中设置以下字段，在运行 `lidar_app` 前创建输出目录。路径相对应用工作目录，已有录制文件将被覆盖。默认留空关闭录制。
+在 `spacetime_planner.params` 中设置以下字段，在运行 `driving_app` 前创建输出目录。路径相对应用工作目录，已有录制文件将被覆盖。默认留空关闭录制。
 
 ```json
 {

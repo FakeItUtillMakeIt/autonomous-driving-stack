@@ -14,11 +14,11 @@ run=output/static-0103
 python tools/reconstruction/refine_static.py "$scene" "$base" "$run/fit" --epochs 2
 model="$run/fit/static.rvgs"
 
-cmake --build build --target lidar_app -j4
+cmake --build build --target driving_app -j4
 python tools/visualization/replay_reality.py "$scene" --fast --native --capture-clock \
   --gaussian-scene "$model" --gaussian-quality 79 --out "$run/demo"
 
-(cd build && ./lidar_app --config "../$run/demo/run.json" --interactive)
+(cd build && ./driving_app --config "../$run/demo/run.json" --interactive)
 ```
 
 拟合器输出 `static.rvgs` 和 `metrics.json`。RVGS 含完整的静态、动态两层。训练前核对录制时间戳。默认每 10 帧保留 1 帧用于评估，训练时同时跳过与留出帧重复的相机曝光。使用其他划分时，训练和评估都需要设置相同的 `--holdout`，并核对基础模型的训练记录。RVGS 文件头没有记录划分信息。

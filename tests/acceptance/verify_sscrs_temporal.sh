@@ -18,7 +18,7 @@ rm -f "$STATS_FILE"
 
 start_ns=$(date +%s%N)
 set +e
-timeout 300 ./lidar_app --config "$CONFIG" >"$LOG_FILE" 2>&1
+timeout 300 ./driving_app --config "$CONFIG" >"$LOG_FILE" 2>&1
 app_rc=$?
 set -e
 end_ns=$(date +%s%N)
@@ -30,7 +30,7 @@ fail_msg() {
 }
 
 if [[ "$app_rc" -ne 0 ]]; then
-    fail_msg "lidar_app exited with code $app_rc"
+    fail_msg "driving_app exited with code $app_rc"
 fi
 
 png_count=0

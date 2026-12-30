@@ -1,6 +1,6 @@
-# LiDAR Detection Pipeline
+# Autonomous Driving Stack
 
-这套 C++17 流水线通过 JSON 配置组合感知、跟踪、建图、规划和控制节点，支持纯 LiDAR、六相机纯视觉和激光与视觉融合。可单独运行感知，也可在高斯自由视角中查看语义占用、目标轨迹和 A* 路径。
+这套 C++17 自动驾驶技术栈通过 JSON 配置组合感知、跟踪、定位、建图、规划、控制和仿真模块，支持纯 LiDAR、六相机纯视觉和激光与视觉融合。可单独运行感知，也可在高斯自由视角中查看语义占用、目标轨迹和 A* 路径。
 
 [系统架构](#架构) · [快速开始](#快速开始) · [选择运行场景](#选择运行场景) · [管线实现](#管线实现) · [编译与验证](#编译与验证) · [性能](#性能)
 
@@ -65,6 +65,14 @@
 
 ## 快速开始
 
+主程序和 CMake 构建目标均为 `driving_app`。旧命令 `./lidar_app` 和 `cmake --build build --target lidar_app` 仍可使用。日志文件前缀为 `autonomous_driving_stack`，C++ 命名空间保持 `lidar_core`。
+
+已有克隆可在仓库根目录更新 SSH 远端。移动本地目录后，请使用新路径重新配置构建目录，并检查自行生成的回放配置中的绝对路径。
+
+```bash
+git remote set-url origin git@github.com:FakeItUtillMakeIt/autonomous-driving-stack.git
+```
+
 从仓库根目录运行以下命令，用自带的 10 帧 KITTI 格式点云同时验证检测和占用。需要 Git LFS、Python 3、CMake 3.21 以上、C++17 编译器、Eigen3、CUDA 和 TensorRT。构建选项见[编译与验证](#编译与验证)。若引擎与本机 GPU 或 TensorRT 不兼容，见[模型说明](assets/README.md)。
 
 ```bash
@@ -73,7 +81,7 @@ sha256sum -c assets/models.sha256
 cmake --preset perception
 cmake --build --preset perception -j4
 python3 tools/validation/check_configs.py --assets --work-dir build-perception config/occupancy/pipeline_perception.json
-(cd build-perception && ./lidar_app --config ../config/occupancy/pipeline_perception.json --async)
+(cd build-perception && ./driving_app --config ../config/occupancy/pipeline_perception.json --async)
 ```
 
 运行结束时应看到 `Processed 10 frames`。检测结果写入 `output/perception/detections/000000.txt` 至 `000009.txt`。占用分支在内存中生成 `OccupancyPacket`，每帧日志包含 `Inferred frame_id` 和 `voxels=2097152`。这个示例没有规划、控制或显示节点。
@@ -98,13 +106,13 @@ FlashOCC 双引擎、两档在线深度引擎及各自的 ONNX 随 Git LFS 分�
 | 激光自主定位建图 | `full` | [局部点云配准](config/mapping/pipeline_lidar_mapping.json) | 六路图像、激光点云、SQLite3 开发库，无需外部位姿 |
 | 激光辅助建图与规划叠加 | `full` | [高斯地图与 A*](config/integrated/pipeline_gaussian_planning.json) | nuScenes 场景、深度引擎、FlashOCC 双引擎和标注轨迹 |
 
-下文的命令均从仓库根目录开始执行。`lidar_app` 按**进程工作目录**解析配置内的相对路径。命令中的 `(cd build && …)` 只在括号内切换目录，执行完会自动回到仓库根目录。
+下文的命令均从仓库根目录开始执行。`driving_app` 按**进程工作目录**解析配置内的相对路径。命令中的 `(cd build && …)` 只在括号内切换目录，执行完会自动回到仓库根目录。
 
 ## 项目结构
 
 | 目录 | 内容 |
 |---|---|
-| `apps/lidar_app/` | 同步、异步和交互模式入口 |
+| `apps/driving_app/` | 同步、异步和交互模式入口 |
 | `include/lidar_core/` | `core/` 管线、队列和工厂，`messages/` 数据包，`interfaces/` 节点接口 |
 | `src/core/` | 节点调度、工厂和管线实现 |
 | `src/common/` | CUDA 和 TensorRT 公共代码 |
@@ -133,7 +141,7 @@ FlashOCC 双引擎、两档在线深度引擎及各自的 ONNX 随 Git LFS 分�
 
 ## 管线实现
 
-[`lidar_app`](apps/lidar_app/main.cpp) 读取 [JSON 配置](config/)，由 [`Pipeline::buildFromJson`](src/core/pipeline_manager.cpp) 按 `nodes` 中的类型创建节点，再按 `edges` 连线。应用从 `source` 读取点云包或相机帧包，交给 `infer`。单路推理可直接使用模型节点，多路点云处理由 `cloud_fanout` 分发同一帧。
+[`driving_app`](apps/driving_app/main.cpp) 读取 [JSON 配置](config/)，由 [`Pipeline::buildFromJson`](src/core/pipeline_manager.cpp) 按 `nodes` 中的类型创建节点，再按 `edges` 连线。应用从 `source` 读取点云包或相机帧包，交给 `infer`。单路推理可直接使用模型节点，多路点云处理由 `cloud_fanout` 分发同一帧。
 
 ### 视觉与融合规划
 
@@ -353,13 +361,13 @@ ctest --preset full -E '^(weights|sparse_ops|preprocess|sparse_conv|semantic_bra
 使用 `full` 预设编译后，以下两条命令分别输出检测文本和带跟踪的俯视图。
 
 ```bash
-(cd build && ./lidar_app --config ../config/detection/pipeline_simple.json)
-(cd build && ./lidar_app --config ../config/detection/pipeline_final.json)
+(cd build && ./driving_app --config ../config/detection/pipeline_simple.json)
+(cd build && ./driving_app --config ../config/detection/pipeline_final.json)
 ```
 
 ### UDP 输入
 
-直接运行 `lidar_app` 会加载 [默认配置](config/integrated/pipeline.json)，监听 UDP 2368 端口。使用仓库中的发送脚本做本机回环测试时，先在一个终端启动循环发送。脚本依赖 NumPy。
+直接运行 `driving_app` 会加载 [默认配置](config/integrated/pipeline.json)，监听 UDP 2368 端口。使用仓库中的发送脚本做本机回环测试时，先在一个终端启动循环发送。脚本依赖 NumPy。
 
 ```bash
 python3 tools/replay/send_bin_raw_udp.py data/ --loop --fps 10
@@ -368,7 +376,7 @@ python3 tools/replay/send_bin_raw_udp.py data/ --loop --fps 10
 再在另一个终端启动接收端。去掉 `--async` 即可同步运行。停止发送后，异步接收端在约 5 秒内没有新帧时退出。
 
 ```bash
-(cd build && ./lidar_app --async)
+(cd build && ./driving_app --async)
 ```
 
 `raw_udp` 读取项目自定义的 XYZI 包。接收 Velodyne 数据包时选择 [Velodyne 配置](config/detection/pipeline_velodyne.json)。
@@ -379,7 +387,7 @@ python3 tools/replay/send_bin_raw_udp.py data/ --loop --fps 10
 
 ```bash
 python3 tools/nuscenes/prepare_nuscenes_mini.py --camera-only --scene scene-0103
-(cd build && ./lidar_app --config ../config/planning/pipeline_vision_planning.json)
+(cd build && ./driving_app --config ../config/planning/pipeline_vision_planning.json)
 ```
 
 [仅规划配置](config/planning/pipeline_vision_planning.json)由相机帧直接触发 FlashOCC。A* 设置 `costmap_only=true`，逐帧根据占用代价地图规划，在日志中输出路径点数和可行性。运行时无需 `poses.csv`、深度引擎、激光点云或目标框。此示例没有在线目标跟踪，未接入控制器。
@@ -387,7 +395,7 @@ python3 tools/nuscenes/prepare_nuscenes_mini.py --camera-only --scene scene-0103
 [实时占用显示](config/integrated/pipeline_vision_occupancy_planning.json)使用同一批六路回放图像在线推理 FlashOCC。显示端读取 `poses.csv`，直接绘制占用、跟踪框、速度和规划路径，不加载相机纹理或深度引擎。默认显示地面占用，按 `V` 切换三维占用表面，按 `P` 切换当前视图的叠加图层。建图和渲染的目标频率分别为 10 Hz 和 30 Hz。
 
 ```bash
-(cd build && ./lidar_app --config ../config/integrated/pipeline_vision_occupancy_planning.json --interactive)
+(cd build && ./driving_app --config ../config/integrated/pipeline_vision_occupancy_planning.json --interactive)
 ```
 
 去掉 `--interactive` 可录制到 `output/vision/occupancy_planning.mp4`。
@@ -395,7 +403,7 @@ python3 tools/nuscenes/prepare_nuscenes_mini.py --camera-only --scene scene-0103
 [高斯显示配置](config/integrated/pipeline_vision_gaussian_planning.json)另外使用 294 档[在线深度引擎](docs/visualization/free_view.md#在线深度估计)，根据 FlashOCC 预测表面估计单目深度的米制尺度。建图使用相机曝光时刻的外部位姿 `poses.csv`，尚未实现视觉里程计。可视化深度误差不会写入 A* 代价地图。
 
 ```bash
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_vision_gaussian_planning.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_vision_gaussian_planning.json)
 bash tests/acceptance/verify_free_view_realtime.sh --vision
 ```
 
@@ -415,8 +423,8 @@ bash tests/acceptance/verify_free_view_realtime.sh --vision
 
 ```bash
 python3 tools/nuscenes/prepare_nuscenes_mini.py --scene scene-0103 --output-dir data/replay/fusion
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_fusion_gaussian_planning.json)
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_fusion_sscrs_gaussian_planning.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_fusion_gaussian_planning.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_fusion_sscrs_gaussian_planning.json)
 ```
 
 输出依次为 `output/fusion/planning.mp4` 和 `output/fusion/sscrs_planning.mp4`。运行以下命令验收 40 帧占用、规划、路径叠加和 10 Hz 建图、30 Hz 渲染的回放目标。
@@ -439,7 +447,7 @@ bash tests/acceptance/verify_free_view_realtime.sh --fusion sscrs
 
 ```bash
 python3 tools/validation/check_configs.py --assets config/integrated/pipeline_dynamic_planning.json
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_dynamic_planning.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_dynamic_planning.json)
 bash tests/acceptance/verify_free_view_realtime.sh --dynamic
 ```
 
@@ -450,8 +458,8 @@ bash tests/acceptance/verify_free_view_realtime.sh --dynamic
 准备同一份 `scene-0103` 和 `model/pointpillar/pointpillar_7728.engine`。优先体验实时显示可先运行轻量版。视频分别写入 `output/fusion/dynamic_detection_fast.mp4` 和 `output/fusion/dynamic_detection.mp4`。
 
 ```bash
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_dynamic_detection_fast.json)
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_dynamic_detection.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_dynamic_detection_fast.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_dynamic_detection.json)
 bash tests/acceptance/verify_free_view_realtime.sh --detection fast
 bash tests/acceptance/verify_free_view_realtime.sh --detection full
 ```
@@ -467,8 +475,8 @@ bash tests/acceptance/verify_free_view_realtime.sh --detection full
 [轻量版](config/mapping/pipeline_local_mapping_fast.json)和[完整版](config/mapping/pipeline_local_mapping.json)分别沿用对应的检测融合配置，把本帧融合占用和自车位姿送入独立建图任务。完整版额外运行 SSC-RS 和后向 PointPillars 检测。左下角显示 128 m × 128 m 的局部鸟瞰图，蓝线记录自车行驶轨迹，箭头指示车头朝向。高斯画面和鸟瞰图使用相同帧号、时间戳及位姿来源。
 
 ```bash
-(cd build && ./lidar_app --async --config ../config/mapping/pipeline_local_mapping_fast.json)
-(cd build && ./lidar_app --async --config ../config/mapping/pipeline_local_mapping.json)
+(cd build && ./driving_app --async --config ../config/mapping/pipeline_local_mapping_fast.json)
+(cd build && ./driving_app --async --config ../config/mapping/pipeline_local_mapping.json)
 bash tests/acceptance/verify_free_view_realtime.sh --local-map fast
 bash tests/acceptance/verify_free_view_realtime.sh --local-map fast --loops 10
 bash tests/acceptance/verify_free_view_realtime.sh --local-map full --loops 10
@@ -485,7 +493,7 @@ RTX 5060 上的 400 帧循环回放中，轻量版建图 9.98 Hz、渲染 29.87 
 安装 SQLite3 开发库后重新配置和编译 `full`，并[准备 nuScenes 场景](#nuscenes-场景准备)。从仓库根目录执行以下命令。
 
 ```bash
-(cd build && ./lidar_app --async --config ../config/mapping/pipeline_global_mapping.json)
+(cd build && ./driving_app --async --config ../config/mapping/pipeline_global_mapping.json)
 python3 tools/visualization/export_global_map.py output/global_mapping/scene-0103-static.sqlite3 --output output/global_mapping/export
 ```
 
@@ -557,11 +565,11 @@ python3 tools/visualization/render_navigation.py \
 [在线感知闭环配置](config/integrated/pipeline_closed_loop_navigation.json)把 FlashOCC、PointPillars、融合占用、跟踪预测、时空规划、PID 控制和自行车模型接成同一闭环。`vehicle_simulator` 用控制指令更新车辆位姿，`frame_rebase` 根据同帧录制位姿把三维占用和目标框重投影到仿真车当前坐标系，使下一帧在线推理继续参与决策。
 
 ```bash
-(cd build && ./lidar_app --async --queue 1 \
+(cd build && ./driving_app --async --queue 1 \
   --config ../config/integrated/pipeline_closed_loop_navigation.json)
 ```
 
-使用脚本可以自行设置全局地图坐标系中的起点和终点。脚本会调用 `navigation_sim` 生成路线、选择最近的录制起始帧、生成闭环配置并启动 `lidar_app`。增加 `--render` 后还会生成二维 MP4 和可交互 HTML。
+使用脚本可以自行设置全局地图坐标系中的起点和终点。脚本会调用 `navigation_sim` 生成路线、选择最近的录制起始帧、生成闭环配置并启动 `driving_app`。增加 `--render` 后还会生成二维 MP4 和可交互 HTML。
 
 ```bash
 python3 tools/closed_loop/run_closed_loop.py \
@@ -578,7 +586,7 @@ python3 tools/closed_loop/run_closed_loop.py \
 [激光定位配置](config/mapping/pipeline_lidar_mapping.json)从原始激光点云估计自车位姿，供语义建图、跟踪、预测和高斯显示使用。相机仍参与占用推理和可视化。此配置以首帧激光坐标为原点，每次启动创建独立数据库，适用于单次行驶回放。
 
 ```bash
-(cd build && ./lidar_app --async --config ../config/mapping/pipeline_lidar_mapping.json)
+(cd build && ./driving_app --async --config ../config/mapping/pipeline_lidar_mapping.json)
 python3 tests/acceptance/verify_lidar_mapping.py
 ```
 
@@ -593,8 +601,8 @@ python3 tests/acceptance/verify_lidar_mapping.py
 ```bash
 db=$(ls -t output/localization/scene-0103-*.sqlite3 | head -1)
 python3 tools/mapping/optimize_map.py "$db" --output output/graph
-(cd build && ./lidar_app --async --config out/graph/rebuild.json)
-(cd build && ./lidar_app --async --config out/graph/revisit.json)
+(cd build && ./driving_app --async --config out/graph/rebuild.json)
+(cd build && ./driving_app --async --config out/graph/revisit.json)
 ```
 
 默认保留坡度。只有在已知路面近似平坦且已知首帧坐标系中的法向量时，才建议添加 `--plane-normal NX NY NZ`。详见[回环、重定位与误差说明](docs/algorithms/lidar_localization.md#回环与高度约束)。
@@ -606,14 +614,14 @@ python3 tools/mapping/optimize_map.py "$db" --output output/graph
 ```bash
 cmake --preset offline-view
 cmake --build --preset offline-view -j4
-(cd build-offline-view && ./lidar_app --config ../config/visualization/pipeline_gaussian_view.json --interactive)
+(cd build-offline-view && ./driving_app --config ../config/visualization/pipeline_gaussian_view.json --interactive)
 ```
 
 查看规划叠加时，使用 `full` 构建，并按[在线深度估计](docs/visualization/free_view.md#在线深度估计)准备 294 档深度引擎，再按 [FlashOCC 在线推理](#flashocc-原生占用与三维可视化)准备场景、轨迹和两个占用引擎。运行前可单独检查这个配置。
 
 ```bash
 python3 tools/validation/check_configs.py --assets config/integrated/pipeline_gaussian_planning.json
-(cd build && ./lidar_app --config ../config/integrated/pipeline_gaussian_planning.json --async --interactive)
+(cd build && ./driving_app --config ../config/integrated/pipeline_gaussian_planning.json --async --interactive)
 ```
 
 按 `P` 切换全部图层、仅路径或关闭叠加。移除 `--interactive` 后视频写入 `output/free_view/planning.mp4`。
@@ -705,7 +713,7 @@ x y z w l h rt class_id score track_id vx vy speed heading
 此配置读取 SemanticKITTI 序列 08，需先通过[参考环境脚本](#ssc-rs-测试资源)准备点云。只使用仓库内的 10 帧点云可直接运行[快速开始](#快速开始)。
 
 ```bash
-(cd build && ./lidar_app --config ../config/occupancy/pipeline_sscrs.json)
+(cd build && ./driving_app --config ../config/occupancy/pipeline_sscrs.json)
 ```
 
 配置 `config/occupancy/pipeline_sscrs.json` 使用 `bin_source → occupancy_infer → occupancy_visualizer`：
@@ -755,8 +763,8 @@ infer(cloud_fanout) -> det_infer(detection_infer) -> tracker -> attribute -> pla
 运行以下两条命令可分别查看结果。
 
 ```bash
-(cd build && ./lidar_app --config ../config/planning/pipeline_sscrs_astar.json)
-(cd build && ./lidar_app --config ../config/planning/pipeline_sscrs_pf.json)
+(cd build && ./driving_app --config ../config/planning/pipeline_sscrs_astar.json)
+(cd build && ./driving_app --config ../config/planning/pipeline_sscrs_pf.json)
 ```
 
 也可在仓库根目录执行 `bash tests/acceptance/verify_sscrs_planning.sh`。该脚本会先清空 `output/sscrs_astar/` 和 `output/sscrs_pf/`，然后重新运行两条管线并检查输出。
@@ -777,7 +785,7 @@ temporal_map -> map_vis(temporal_map_visualizer)
 运行（输入为 `data/test_1` 的 108 帧点云，输出到 `output/temporal_map/`）：
 
 ```bash
-(cd build && ./lidar_app --config ../config/occupancy/pipeline_sscrs_temporal.json)
+(cd build && ./driving_app --config ../config/occupancy/pipeline_sscrs_temporal.json)
 ```
 
 位姿来源（`pose_estimator`）：
@@ -800,7 +808,7 @@ temporal_map -> map_vis(temporal_map_visualizer)
 `config/occupancy/pipeline_sscrs_temporal_color.json` 在时序模式基础上开启相机彩色投影（Phase 2）：
 
 ```bash
-(cd build && ./lidar_app --config ../config/occupancy/pipeline_sscrs_temporal_color.json)
+(cd build && ./driving_app --config ../config/occupancy/pipeline_sscrs_temporal_color.json)
 ```
 
 - 相机参数：`enable_color: true`、`camera_image_dir: "../data/test_1/image"`、`calib_velo_to_cam: "../data/test_1/calib_velo_to_cam.txt"`、`calib_cam_to_cam: "../data/test_1/calib_cam_to_cam.txt"`、`camera_index: 2`、`camera_image_digits: 10`、`camera_min_depth: 0.5`。
@@ -830,7 +838,7 @@ python3 tools/nuscenes/prepare_nuscenes_mini.py \
 使用 `full` 预设时，可以运行六相机着色示例。只体验自由视角时，直接回到[自由视角与规划叠加](#自由视角与规划叠加)。
 
 ```bash
-(cd build && ./lidar_app --config ../config/occupancy/pipeline_sscrs_nuscenes_color.json)
+(cd build && ./driving_app --config ../config/occupancy/pipeline_sscrs_nuscenes_color.json)
 ```
 
 转换输出每个场景 `prepared/<scene>/`：
@@ -887,8 +895,8 @@ python3 tests/acceptance/verify_flashocc_trt.py
 输出 `OccupancyPacket` 使用 `200 × 200 × 16` 网格，每格 0.4 米，按 X、Y、Z 排列，Z 变化最快。沿用原对照数据的坐标约定，以左前相机曝光时刻为投影参考，网格原点为 `(-40, -40, -1) - lidar_translation`。彩色和语义示例将占用融合到 `400 × 400 × 16` 滚动地图。
 
 ```bash
-(cd build && ./lidar_app --config ../config/occupancy/pipeline_flashocc_nuscenes_color.json)
-(cd build && ./lidar_app --config ../config/occupancy/pipeline_flashocc_nuscenes_semantic.json)
+(cd build && ./driving_app --config ../config/occupancy/pipeline_flashocc_nuscenes_color.json)
+(cd build && ./driving_app --config ../config/occupancy/pipeline_flashocc_nuscenes_semantic.json)
 ```
 
 输出位于 `output/flashocc_nuscenes_native*`，包括 BEV、三维着色和语义地图的 PNG 与 MP4。规划示例另需[在线深度引擎](docs/visualization/free_view.md#在线深度估计)。
@@ -941,7 +949,7 @@ ctest --preset full
 # 在线六相机深度、FlashOCC 在线推理、A* 路径叠加和实时帧率
 bash tests/acceptance/verify_free_view_realtime.sh --planning
 
-# 评估/可视化集成测试（需要先编译 lidar_app）
+# 评估/可视化集成测试（需要先编译 driving_app）
 bash tests/acceptance/verify_sscrs_files.sh
 
 # 时序局部占用地图集成验收（108 帧 test_1，含可选 MP4）

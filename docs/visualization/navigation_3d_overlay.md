@@ -17,7 +17,7 @@
 }
 ```
 
-实际路径相对于 `lidar_app` 工作目录解析。路线和轨迹必须同时配置；省略 `view3d_navigation_summary` 时，节点会读取路线同目录下的 `summary.json`，不存在时使用默认 4.5 × 1.9 m 车辆尺寸。`view3d_navigation_overlay=false` 可关闭整个叠加层。
+实际路径相对于 `driving_app` 工作目录解析。路线和轨迹必须同时配置；省略 `view3d_navigation_summary` 时，节点会读取路线同目录下的 `summary.json`，不存在时使用默认 4.5 × 1.9 m 车辆尺寸。`view3d_navigation_overlay=false` 可关闭整个叠加层。
 
 全局配置 [pipeline_global_mapping.json](../../config/mapping/pipeline_global_mapping.json) 已预留这些空参数。填写路径并保持 `view3d_local_map=true`，即可在同步后的 3DGS 帧上显示叠加内容。
 

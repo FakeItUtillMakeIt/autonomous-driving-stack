@@ -25,13 +25,13 @@ cd "$BUILD_DIR"
 rm -rf out/nuscenes_multicam out/nuscenes_multicam.mp4
 
 set +e
-timeout 300 ./lidar_app --config "$CONFIG" >"$LOG_FILE" 2>&1
+timeout 300 ./driving_app --config "$CONFIG" >"$LOG_FILE" 2>&1
 app_rc=$?
 set -e
 
 fail=0
 fail_msg() { echo "FAIL: $*" >&2; fail=1; }
-[[ "$app_rc" -eq 0 ]] || fail_msg "lidar_app exited with $app_rc"
+[[ "$app_rc" -eq 0 ]] || fail_msg "driving_app exited with $app_rc"
 
 png_count=0
 if [[ -d out/nuscenes_multicam ]]; then

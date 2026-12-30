@@ -26,7 +26,7 @@ def verify(work):
         (data / name).symlink_to((SCENE / name).resolve(strict=True))
     (work.parent / "model").symlink_to(ROOT / "model")
     (work / "pipeline.json").write_text(json.dumps(config))
-    run = subprocess.run([BUILD / "lidar_app", "--async", "--config", "pipeline.json"],
+    run = subprocess.run([BUILD / "driving_app", "--async", "--config", "pipeline.json"],
                          cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, timeout=120)
     log = run.stdout

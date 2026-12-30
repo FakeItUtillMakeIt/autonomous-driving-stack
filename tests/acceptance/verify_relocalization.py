@@ -55,7 +55,7 @@ def match(database, work, scene):
     nodes["pose_estimator"].update(history_database=str(database), history_clouds=str(SCENE / "pointcloud"))
     pipeline = work / "match.json"
     pipeline.write_text(json.dumps(cfg))
-    result = subprocess.run([ROOT / "build/lidar_app", "--async", "--config", pipeline],
+    result = subprocess.run([ROOT / "build/driving_app", "--async", "--config", pipeline],
                             cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, timeout=90)
     if result.returncode:

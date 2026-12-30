@@ -32,7 +32,7 @@ def main():
     expected_frames = len(json.loads(manifest_path.read_text())["frames"])
 
     result = subprocess.run(
-        [str(args.work_dir / "lidar_app"), "--async", "--queue", "1",
+        [str(args.work_dir / "driving_app"), "--async", "--queue", "1",
          "--config", str(args.config)],
         cwd=args.work_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=args.timeout)

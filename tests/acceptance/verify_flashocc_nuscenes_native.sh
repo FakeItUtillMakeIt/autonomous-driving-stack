@@ -22,9 +22,9 @@ mkdir -p ../data/replay
 ln -s "$REPO_ROOT/data/replay/flashocc" ../data/replay/flashocc
 
 set +e
-timeout 300 "$BUILD_DIR/lidar_app" --config "$REPO_ROOT"/config/occupancy/pipeline_flashocc_nuscenes_color.json >"$COLOR_LOG" 2>&1
+timeout 300 "$BUILD_DIR/driving_app" --config "$REPO_ROOT"/config/occupancy/pipeline_flashocc_nuscenes_color.json >"$COLOR_LOG" 2>&1
 color_rc=$?
-timeout 200 "$BUILD_DIR/lidar_app" --config "$REPO_ROOT"/config/occupancy/pipeline_flashocc_nuscenes_semantic.json >"$SEM_LOG" 2>&1
+timeout 200 "$BUILD_DIR/driving_app" --config "$REPO_ROOT"/config/occupancy/pipeline_flashocc_nuscenes_semantic.json >"$SEM_LOG" 2>&1
 sem_rc=$?
 set -e
 

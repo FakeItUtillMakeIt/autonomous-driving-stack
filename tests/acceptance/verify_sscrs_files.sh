@@ -15,7 +15,7 @@ cd "$BUILD_DIR"
 rm -rf out/occupancy
 
 set +e
-timeout 120 ./lidar_app --config "$CONFIG" >"$LOG_FILE" 2>&1
+timeout 120 ./driving_app --config "$CONFIG" >"$LOG_FILE" 2>&1
 app_rc=$?
 set -e
 

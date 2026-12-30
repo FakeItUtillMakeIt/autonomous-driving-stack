@@ -7,7 +7,7 @@
       "id": "source",
       "type": "bin_source",
       "params": {
-        "input_path": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/pointcloud",
+        "input_path": "./out/continuous-80uodd3r/aligned/scene-1077/pointcloud",
         "input_type": "bin"
       }
     },
@@ -15,7 +15,7 @@
       "id": "infer",
       "type": "cloud_fanout",
       "params": {
-        "timestamp_manifest": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/cameras.json"
+        "timestamp_manifest": "./out/continuous-80uodd3r/aligned/scene-1077/cameras.json"
       }
     },
     {
@@ -35,7 +35,7 @@
       "params": {
         "model_path": "../model/flashocc/occupancy.plan",
         "camera_engine": "../model/flashocc/camera.plan",
-        "camera_manifest": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/cameras.json",
+        "camera_manifest": "./out/continuous-80uodd3r/aligned/scene-1077/cameras.json",
         "prefetch_images": true,
         "share_images": true,
         "max_camera_skew_ms": 60
@@ -57,8 +57,8 @@
       "type": "pose_estimator",
       "params": {
         "pose_source": "lidar_submap",
-        "history_database": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/map.sqlite3",
-        "history_clouds": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/pointcloud",
+        "history_database": "./out/continuous-80uodd3r/aligned/scene-1077/map.sqlite3",
+        "history_clouds": "./out/continuous-80uodd3r/aligned/scene-1077/pointcloud",
         "odom_max_points": 2000,
         "odom_max_iterations": 12
       }
@@ -133,7 +133,7 @@
         "vehicle_width": 1.9,
         "min_turn_radius": 5.0,
         "half_corridor": 4.5,
-        "global_route_csv": "/home/sevnce/project/lidar_detection_pipeline/output/navigation/local-scene-1077/route.csv",
+        "global_route_csv": "./out/navigation/local-scene-1077/route.csv",
         "record_perception": "",
         "record_frame": "",
         "cruise_speed": 6.0,
@@ -183,7 +183,7 @@
       "id": "map",
       "type": "gaussian_map",
       "params": {
-        "camera_manifest": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/cameras.json",
+        "camera_manifest": "./out/continuous-80uodd3r/aligned/scene-1077/cameras.json",
         "voxel_m": 0.05,
         "radius_m": 0.085,
         "range_m": 40,

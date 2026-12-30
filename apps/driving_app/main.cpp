@@ -1,4 +1,4 @@
-// apps/lidar_app/main.cpp
+// apps/driving_app/main.cpp
 #include <cinttypes>
 #include <iostream>
 #include <string>
@@ -22,7 +22,7 @@ static volatile bool g_running = true;
 static void signalHandler(int) { g_running = false; }
 
 static void printHelp() {
-    LOG_INFO_FMT("[Main] Usage: lidar_app [options]");
+    LOG_INFO_FMT("[Main] Usage: driving_app [options]");
     LOG_INFO_FMT("[Main] Options:");
     LOG_INFO_FMT("[Main]   --config <path>    JSON config file path");
     LOG_INFO_FMT("[Main]   --interactive       Open free-view window instead of writing 3D files");
@@ -145,7 +145,7 @@ int main(int argc, char** argv) {
     // 设置日志
     LogManager::Config log_config;
     log_config.log_dir = "./logs";
-    log_config.log_name = "lidar_detection_pipeline";
+    log_config.log_name = "autonomous_driving_stack";
     log_config.level = LogManager::Level::S_INFO;
     log_config.max_file_size = 5 * 1024 * 1024; // 5MB
     log_config.max_files = 5;

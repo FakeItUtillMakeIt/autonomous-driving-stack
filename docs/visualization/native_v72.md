@@ -2,14 +2,14 @@
 
 V7.2 复用 [V7.1 的混合训练模型](quality_v71.md)。每步训练使用 800×450 像素，后期包含从 1600×900 原图截取的裁块。训练分辨率和显示分辨率可以分别选择。以下示例输出 1280×720 视频。
 
-在 `lidar_app` 的 FreeView 中，CUDA 直接从高斯场景生成颜色和深度，可以按当前相机旋转、缩放或平移。该模式需要已重建的录制场景，运动实例由离线标注驱动。在线占用、感知、规划和控制继续使用原始传感器链路。未指定场景时，原有在线显示行为保持不变。
+在 `driving_app` 的 FreeView 中，CUDA 直接从高斯场景生成颜色和深度，可以按当前相机旋转、缩放或平移。该模式需要已重建的录制场景，运动实例由离线标注驱动。在线占用、感知、规划和控制继续使用原始传感器链路。未指定场景时，原有在线显示行为保持不变。
 
 ## 生成和回放
 
 使用启用了 FreeView 和 CUDA 的完整构建。以下命令从仓库根目录运行。导出需要 PyTorch 和 NumPy，回放运行时无需 PyTorch、gsplat 或预渲染图层。示例使用已完成的 V7.1 训练目录，生成时请使用新的文件名和输出目录。
 
 ```bash
-cmake --build build --target lidar_app -j4
+cmake --build build --target driving_app -j4
 scene=data/replay/continuous/scene-0103
 model=output/native-0103/scene.rvgs
 python tools/reconstruction/export_native.py output/v71/fit/step-15000.pt "$model"

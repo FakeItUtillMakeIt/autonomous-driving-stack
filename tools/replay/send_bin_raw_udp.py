@@ -10,7 +10,7 @@
   python tools/replay/send_bin_raw_udp.py data/ --loop --fps 10
 
 接收端:
-  cd build && ./lidar_app --config ../config/detection/pipeline_raw_udp.json
+  cd build && ./driving_app --config ../config/detection/pipeline_raw_udp.json
 """
 
 import argparse

@@ -1,6 +1,6 @@
 {
     "pipeline": {
-        "id": "lidar_detection_pipeline_flashocc_nuscenes_native"
+        "id": "autonomous_driving_stack_flashocc_nuscenes_native"
     },
     "nodes": [
         {

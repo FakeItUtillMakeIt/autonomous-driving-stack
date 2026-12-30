@@ -116,7 +116,7 @@ def validate(config, work_dir, models_only=False):
                 hint = ", run git lfs pull" if key in MODEL_FILES else ""
                 raise ValueError(f"{name}.{key} missing or invalid at {path.resolve()}{hint}")
     if nodes.get("source") not in {"bin_source", "flashocc_camera_source", "closed_loop_source"} or "infer" not in nodes:
-        raise ValueError("lidar_app requires source and infer entry nodes")
+        raise ValueError("driving_app requires source and infer entry nodes")
     camera_source = nodes["source"] == "flashocc_camera_source"
     entry = next(n for n in config["nodes"] if n["id"] == "infer")
     camera_input = (nodes["infer"] == "flashocc_trt_infer" and

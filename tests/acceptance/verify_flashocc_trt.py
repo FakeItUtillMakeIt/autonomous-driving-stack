@@ -16,7 +16,7 @@ BUILD = ROOT / 'build'
 def run(work, config, *flags):
     path = work / 'pipeline.json'
     path.write_text(json.dumps(config))
-    return subprocess.run([BUILD / 'lidar_app', '--config', path, *flags],
+    return subprocess.run([BUILD / 'driving_app', '--config', path, *flags],
                           cwd=work, text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=60)
 

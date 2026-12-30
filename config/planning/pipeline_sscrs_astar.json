@@ -1,6 +1,6 @@
 {
     "pipeline": {
-        "id": "lidar_detection_pipeline_sscrs_astar"
+        "id": "autonomous_driving_stack_sscrs_astar"
     },
     "nodes": [
         {

@@ -7,13 +7,13 @@
 在仓库根目录执行以下命令。请使用已经拟合的 RVGS 路径和新的输出目录。
 
 ```bash
-cmake --build build --target lidar_app -j4
+cmake --build build --target driving_app -j4
 scene=data/replay/continuous/scene-0103
 model=output/v77/fit/vehicles.rvgs
 python tools/visualization/replay_reality.py "$scene" --fast --native --capture-clock \
   --gaussian-scene "$model" --gaussian-quality 79 --out output/v79/demo
 
-(cd build && ./lidar_app --config ../output/v79/demo/run.json --interactive)
+(cd build && ./driving_app --config ../output/v79/demo/run.json --interactive)
 ```
 
 回放命令可以直接加 `--interactive`。通过 `--gaussian-quality 77`、`78`、`79` 切换阶段，也可设置 JSON 中的 `view3d_gaussian_quality`。78 和 79 默认开启 `view3d_taa`，显式设为 `false` 可关闭时序融合。保留 `--gaussian-refine` 的默认等级 73。

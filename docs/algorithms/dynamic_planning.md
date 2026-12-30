@@ -31,7 +31,7 @@
 
 ```bash
 ctest --test-dir build -R 'occupancy_instances|dynamic_planning|planner_costmap|free_view' --output-on-failure
-(cd build && ./lidar_app --async --config ../config/integrated/pipeline_dynamic_planning.json)
+(cd build && ./driving_app --async --config ../config/integrated/pipeline_dynamic_planning.json)
 bash tests/acceptance/verify_free_view_realtime.sh --dynamic
 
 python3 tools/nuscenes/prepare_nuscenes_mini.py --scene scene-0061 --scene scene-0553 \

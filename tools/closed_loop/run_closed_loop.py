@@ -77,11 +77,13 @@ def main():
     config = json.loads(template_path.read_text())
     nodes = {node["id"]: node for node in config["nodes"]}
     source_params = nodes["source"]["params"]
-    source_cloud = (args.source_cloud or Path(source_params["input_path"])).resolve()
+    # Template paths follow the application working directory. Explicit CLI
+    # overrides remain relative to the caller's current directory.
+    source_cloud = (args.source_cloud or work_dir / source_params["input_path"]).resolve()
     scene_dir = source_cloud.parent
     database = (args.database or scene_dir / "map.sqlite3").resolve()
-    camera_manifest = (args.camera_manifest or Path(
-        nodes["occ_infer"]["params"]["camera_manifest"])).resolve()
+    camera_manifest = (args.camera_manifest or
+                       work_dir / nodes["occ_infer"]["params"]["camera_manifest"]).resolve()
     reference_poses = (args.reference_poses or scene_dir / "poses.csv").resolve()
     if not database.is_file() or not camera_manifest.is_file() or not reference_poses.is_file():
         raise RuntimeError("database, camera manifest or reference poses is missing")
@@ -158,7 +160,7 @@ def main():
         return 0
 
     result = subprocess.run(
-        [str(work_dir / "lidar_app"), "--async", "--queue", "1",
+        [str(work_dir / "driving_app"), "--async", "--queue", "1",
          "--config", str(closed_config)],
         cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     (output / "run.log").write_text(result.stdout)

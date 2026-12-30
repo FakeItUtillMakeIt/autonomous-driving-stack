@@ -146,14 +146,14 @@ Ego =====>     ╭───╮
 
 ```bash
 cd build
-./lidar_app --config ../config/integrated/pipeline.json
+./driving_app --config ../config/integrated/pipeline.json
 ```
 
 ### 6.2 运行 A* 算法
 
 ```bash
 cd build
-./lidar_app --config ../config/planning/pipeline_astar.json
+./driving_app --config ../config/planning/pipeline_astar.json
 ```
 
 ### 6.3 输出目录

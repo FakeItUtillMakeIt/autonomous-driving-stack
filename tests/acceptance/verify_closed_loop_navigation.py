@@ -31,7 +31,7 @@ def main():
     control_path = work_dir / nodes["control_output"]["params"]["output_path"]
 
     result = subprocess.run(
-        [str(work_dir / "lidar_app"), "--async", "--queue", "1",
+        [str(work_dir / "driving_app"), "--async", "--queue", "1",
          "--config", str(config_path)],
         cwd=work_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=args.timeout)

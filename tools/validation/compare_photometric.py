@@ -30,7 +30,7 @@ def replay(folder, layer):
     path = folder/'config.json'
     path.write_text(json.dumps(config, indent=2))
     with (folder/'run.log').open('w') as log:
-        subprocess.run(['./lidar_app', '--async', '--config', str(path)], cwd=ROOT/'build',
+        subprocess.run(['./driving_app', '--async', '--config', str(path)], cwd=ROOT/'build',
                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
     report = (folder/'run.log').read_text()
     if 'backend=cuda' not in report or 'backend=cpu' in report:

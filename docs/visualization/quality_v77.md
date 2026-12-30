@@ -14,7 +14,7 @@
 在仓库根目录执行。使用 full 构建、连续回放数据和 [V7.1 训练环境](quality_v71.md)。拟合读取 `offline_boxes.json`、`poses.csv`、相机图像及标定、激光点云和 RVGS 实例表。模型时间戳与采集时间戳必须匹配。每次拟合和回放均使用新的输出目录。
 
 ```bash
-cmake --build build --target lidar_app -j4
+cmake --build build --target driving_app -j4
 scene=data/replay/continuous/scene-0103
 base=output/v72/scene.rvgs
 python tools/reconstruction/refine_actors.py "$scene" "$base" output/v77/actors
@@ -24,7 +24,7 @@ python tools/visualization/replay_reality.py "$scene" --fast --native --capture-
   --gaussian-scene "$model" --gaussian-quality 77 --out output/v77/demo
 
 # 复用生成的配置打开交互窗口
-(cd build && ./lidar_app --config ../output/v77/demo/run.json --interactive)
+(cd build && ./driving_app --config ../output/v77/demo/run.json --interactive)
 ```
 
 可在回放命令中直接添加 `--interactive`。左键旋转，滚轮缩放，`F` 跟车，`T` 俯视，`V` 切换占用视图，`Esc` 退出。只想试用显示增强时，可以跳过车辆拟合并传入原始 RVGS。回放不会自动训练。

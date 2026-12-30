@@ -29,7 +29,7 @@ for name, config, backend in [('orbit','free_view','raycast'),
     (work/f'{name}.json').write_text(json.dumps(data))
 PY
 for name in orbit surface raw textures; do
-    timeout 180 ./lidar_app --config "$work/$name.json" > "$work/$name.log" 2>&1 ||
+    timeout 180 ./driving_app --config "$work/$name.json" > "$work/$name.log" 2>&1 ||
         { tail -30 "$work/$name.log"; exit 1; }
     frames=$(ffprobe -v error -select_streams v:0 -count_frames \
         -show_entries stream=nb_read_frames -of csv=p=0 "$work/$name.mp4")

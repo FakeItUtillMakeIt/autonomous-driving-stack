@@ -9,7 +9,7 @@ cd "$BUILD_DIR"
 
 rm -rf out/bev_astar out/trajectory_astar
 
-./lidar_app --config "$CONFIG" >/tmp/opencode/visualizer_check.log 2>&1
+./driving_app --config "$CONFIG" >/tmp/opencode/visualizer_check.log 2>&1
 
 bev_count=$(find out/bev_astar -maxdepth 1 -name '*.png' 2>/dev/null | wc -l)
 traj_count=$(find out/trajectory_astar -maxdepth 1 -name '*.png' 2>/dev/null | wc -l)

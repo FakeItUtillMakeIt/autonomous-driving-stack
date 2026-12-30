@@ -188,7 +188,7 @@ def main():
         v.update(view3d_virtual=True, view3d_perception=True)
     (dest/"run.json").write_text(json.dumps(config,indent=2)+"\n")
     with (dest/"run.log").open("w") as log:
-        subprocess.run([ROOT/"build/lidar_app","--config","run.json"],cwd=dest,
+        subprocess.run([ROOT/"build/driving_app","--config","run.json"],cwd=dest,
                        check=True,stdout=log,stderr=subprocess.STDOUT)
     text=(dest/"run.log").read_text(errors="replace")
     if "[error]" in text or not (dest/"view.mp4").stat().st_size:

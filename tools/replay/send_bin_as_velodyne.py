@@ -11,7 +11,7 @@
   python tools/replay/send_bin_as_velodyne.py data/ --loop --fps 10
 
   # 管道端 (另一终端, 需有 DISPLAY 环境变量)
-  cd build && ./lidar_app --config ../config/detection/pipeline_velodyne.json
+  cd build && ./driving_app --config ../config/detection/pipeline_velodyne.json
 """
 
 import argparse

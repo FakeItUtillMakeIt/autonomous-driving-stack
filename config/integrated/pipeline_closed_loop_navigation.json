@@ -7,7 +7,7 @@
       "id": "source",
       "type": "closed_loop_source",
       "params": {
-        "input_path": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/pointcloud",
+        "input_path": "./out/continuous-80uodd3r/aligned/scene-1077/pointcloud",
         "loop": true,
         "max_frames": 340,
         "start_frame_index": 0,
@@ -19,7 +19,7 @@
       "id": "infer",
       "type": "cloud_fanout",
       "params": {
-        "timestamp_manifest": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/cameras.json"
+        "timestamp_manifest": "./out/continuous-80uodd3r/aligned/scene-1077/cameras.json"
       }
     },
     {
@@ -39,7 +39,7 @@
         "goal_tolerance_m": 2.5,
         "stopped_speed_mps": 0.1,
         "hold_at_goal": true,
-        "global_route_csv": "/home/sevnce/project/lidar_detection_pipeline/output/navigation/local-scene-1077/route.csv",
+        "global_route_csv": "./out/navigation/local-scene-1077/route.csv",
         "output_path": "./out/closed_loop_navigation/vehicle_states.jsonl"
       }
     },
@@ -60,7 +60,7 @@
       "params": {
         "model_path": "../model/flashocc/occupancy.plan",
         "camera_engine": "../model/flashocc/camera.plan",
-        "camera_manifest": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/cameras.json",
+        "camera_manifest": "./out/continuous-80uodd3r/aligned/scene-1077/cameras.json",
         "prefetch_images": true,
         "share_images": false,
         "max_camera_skew_ms": 60
@@ -81,7 +81,7 @@
       "id": "rebase_occ",
       "type": "frame_rebase",
       "params": {
-        "reference_pose_file": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/poses.csv",
+        "reference_pose_file": "./out/continuous-80uodd3r/aligned/scene-1077/poses.csv",
         "reference_frame_count": 200,
         "reference_start_frame": 0
       }
@@ -90,7 +90,7 @@
       "id": "rebase_det",
       "type": "frame_rebase",
       "params": {
-        "reference_pose_file": "/home/sevnce/project/lidar_detection_pipeline/output/continuous-80uodd3r/aligned/scene-1077/poses.csv",
+        "reference_pose_file": "./out/continuous-80uodd3r/aligned/scene-1077/poses.csv",
         "reference_frame_count": 200,
         "reference_start_frame": 0
       }
@@ -165,7 +165,7 @@
         "vehicle_width": 1.9,
         "min_turn_radius": 5.0,
         "half_corridor": 4.5,
-        "global_route_csv": "/home/sevnce/project/lidar_detection_pipeline/output/navigation/local-scene-1077/route.csv",
+        "global_route_csv": "./out/navigation/local-scene-1077/route.csv",
         "record_perception": "",
         "record_frame": "",
         "cruise_speed": 12.0,

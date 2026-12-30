@@ -81,7 +81,7 @@ def verify(build, tmp):
     pipeline.write_text(json.dumps(config))
 
     def replay(run):
-        result = subprocess.run(["./lidar_app", "--async", "--config", str(pipeline)], cwd=build,
+        result = subprocess.run(["./driving_app", "--async", "--config", str(pipeline)], cwd=build,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
         log = result.stdout
         if result.returncode:

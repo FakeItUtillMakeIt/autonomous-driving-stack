@@ -8,7 +8,7 @@
 
 ```bash
 cd build
-./lidar_app --config ../config/visualization/pipeline_gaussian_view.json --interactive
+./driving_app --config ../config/visualization/pipeline_gaussian_view.json --interactive
 ```
 
 在有图形桌面的终端运行。交互窗口在独立线程读取最新快照。同步和异步模式在输入结束后均保留窗口，按 Esc 或关闭窗口退出。按空格固定当前快照，后台数据流继续更新，恢复时回到最新帧。默认保留最近 12 帧，已从历史队列移除的旧帧无法再回看。
@@ -40,9 +40,9 @@ cd build
 | `pipeline_gaussian_planning.json` | 在线深度、在线 FlashOCC 占用、共享目标轨迹、逐帧 A* 规划与三维叠加 | `planning.mp4` |
 
 ```bash
-./lidar_app --config ../config/visualization/pipeline_gaussian_view.json
+./driving_app --config ../config/visualization/pipeline_gaussian_view.json
 # 先按 README 准备 FlashOCC 双引擎和 ../data/replay/flashocc/scene-0103
-./lidar_app --config ../config/visualization/pipeline_free_view.json
+./driving_app --config ../config/visualization/pipeline_free_view.json
 ```
 
 在时序占用管线中将 `view3d_renderer` 改为 `gaussian`，即可提取六邻域表面体素并渲染。体素大小仍为 0.4 m。原始点云的稀疏地图使用 0.05 m 网格。两种高斯模式都用各向同性核，先确定每个像素最近的深度，再按高斯权重混合同一表面附近的样本。没有逐场景训练或生成式图像修复，遮挡背面、远处和无观测区域可能出现空洞与散点。
@@ -54,14 +54,14 @@ cd build
 在仓库根目录运行 `git lfs pull`，然后用 `sha256sum -c assets/models.sha256` 校验文件。两档 Depth Anything V2 Small 的 ONNX 和 TensorRT 引擎均位于 `model/depth_anything_v2/`。若引擎与目标 GPU 或 TensorRT 环境不兼容，可用 `python3 tools/nuscenes/build_depth_engine.py --from-onnx` 重建。详见[模型准备、版本与重建](../../assets/README.md)。运行时无需 Python。
 
 ```bash
-cmake --build build --target lidar_app -j4
+cmake --build build --target driving_app -j4
 python3 tools/nuscenes/free_view_tracks.py ~/dataset/nuscenes \
     --scene scene-0103 --out data/replay/free_view/tracks.json
 python3 tools/validation/check_configs.py --models-only config/visualization/pipeline_gaussian_online.json
 cd build
-./lidar_app --config ../config/visualization/pipeline_gaussian_online.json --async
+./driving_app --config ../config/visualization/pipeline_gaussian_online.json --async
 # 桌面交互，关闭视频输出
-./lidar_app --config ../config/visualization/pipeline_gaussian_online.json --async --interactive
+./driving_app --config ../config/visualization/pipeline_gaussian_online.json --async --interactive
 ```
 
 两档均为静态 Batch 6 的 FP16 引擎，输入 `images` 为 FP32 NCHW，输出 `depth` 为 FP32 NHW 相对视差。只构建一档可加 `--sizes 518` 或 `--sizes 294`。用 `gaussian_map.depth_engine` 切换，路径相对进程工作目录。
@@ -123,9 +123,9 @@ cd build
 
 ```bash
 cd build
-./lidar_app --config ../config/integrated/pipeline_gaussian_planning.json --async --interactive
+./driving_app --config ../config/integrated/pipeline_gaussian_planning.json --async --interactive
 # 录制 out/free_view/planning.mp4
-./lidar_app --config ../config/integrated/pipeline_gaussian_planning.json --async
+./driving_app --config ../config/integrated/pipeline_gaussian_planning.json --async
 ```
 
 | 图层 | 含义 |
@@ -145,11 +145,11 @@ cd build
 在仓库根目录编译，按下文“补点与动态目标回放”准备 `tracks.json`。深度缓存可选，缺失时使用 LiDAR 插值。要完全跳过标注和深度缓存，将地图参数 `tracks_file`、`depth_dir` 和 `surface_dir` 设为空字符串。
 
 ```bash
-cmake --build build --target lidar_app test_free_view -j4
+cmake --build build --target driving_app test_free_view -j4
 cd build
-./lidar_app --config ../config/visualization/pipeline_gaussian_realtime.json --interactive
+./driving_app --config ../config/visualization/pipeline_gaussian_realtime.json --interactive
 # 无窗口录制，输出 out/free_view/realtime.mp4
-./lidar_app --config ../config/visualization/pipeline_gaussian_realtime.json
+./driving_app --config ../config/visualization/pipeline_gaussian_realtime.json
 ```
 
 | 节点参数 | 实时示例 | 行为 |
@@ -173,9 +173,9 @@ CUDA 渲染线程使用独立的非阻塞流。连续采样同一张不可变地
 在仓库根目录运行以下命令。示例沿用全局建图的 scene-0103 数据，使用独立的输出目录。重复运行时如需从空地图开始，请为 global_map_path 指定新的文件名。
 
 ```bash
-cmake --build build -j4 --target lidar_app test_free_view
+cmake --build build -j4 --target driving_app test_free_view
 mkdir -p build/out/reality
-(cd build && ./test_free_view && ./lidar_app --config ../config/visualization/pipeline_reality_view.json)
+(cd build && ./test_free_view && ./driving_app --config ../config/visualization/pipeline_reality_view.json)
 ```
 
 - `gaussian_map.reality_view` 默认为 false。启用后，分相机进行深度测试，只融合与最近表面深度一致的颜色。画面中心获得更高权重。CPU 和 CUDA 都检查虚拟画面中的三角形跨度与源深度跳变，避免把地平线上相邻但深度差大的路面采样全部剔除。没有深度的上半幅像素不再被固定放置到 65 米。
@@ -206,9 +206,9 @@ mkdir -p build/out/reality
 
 ~~~bash
 export CPATH=/usr/local/cuda-12.6/include:$CPATH
-cmake --build build -j4 --target lidar_app test_free_view
+cmake --build build -j4 --target driving_app test_free_view
 (cd build && ./test_free_view)
-(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v6_realtime.json)
+(cd build && ./driving_app --config ../config/visualization/pipeline_reality_v6_realtime.json)
 ~~~
 
 Python 脚本调用同一 C++ 可执行文件。快速预设使用 294 深度引擎、CPU 基础解码器、CUDA 光栅化和局部场景缓存，省去全局地图导出。完整预设保留全局地图与 GPU 基础解码器。--hd 使用 518 引擎和原生 1920×1080 输出。选择 CPU 绘制时沿用原有合成路径，缺少 CUDA 常驻合成步骤，画面和性能可能不同。
@@ -243,9 +243,9 @@ python3 "$tools/summarize_reality.py" "$out/50" "$out/60"
 
 ~~~bash
 export CPATH=/usr/local/cuda-12.6/include:$CPATH
-cmake --build build -j4 --target lidar_app test_free_view
+cmake --build build -j4 --target driving_app test_free_view
 (cd build && ./test_free_view)
-(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v5_realtime.json)
+(cd build && ./driving_app --config ../config/visualization/pipeline_reality_v5_realtime.json)
 ~~~
 
 Python 生成配置、调用同一 C++ 程序并汇总结果。逐版测试可使用如下命令，每次输出到新目录。快速模式使用 294 深度引擎、640×360 环境图、原生 1280×720 自车、CPU 基础解码器和 CUDA 光栅化。自适应相机更新目标为每秒 30 次，输入每秒 10 组。实际吞吐量和视频文件的编码帧率分别统计。
@@ -297,9 +297,9 @@ scene-1077 使用 --fast 代替 --native，并将 --frames 改成 200。深度�
 
 ~~~bash
 export CPATH=/usr/local/cuda-12.6/include:$CPATH
-cmake --build build -j4 --target lidar_app test_free_view
+cmake --build build -j4 --target driving_app test_free_view
 (cd build && ./test_free_view)
-(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v41_realtime.json)
+(cd build && ./driving_app --config ../config/visualization/pipeline_reality_v41_realtime.json)
 ~~~
 
 #### 算法变化
@@ -333,14 +333,13 @@ python3 tools/visualization/replay_reality.py "$scene" --version 41 --hd --match
 
 #### 本机运行
 
-WSL 项目位于 /home/sevnce/project/lidar_detection_pipeline。需要已有的 CUDA、TensorRT、OpenCV、Assimp、标定和引擎文件。沿用当前 Release 构建及 WITH_FREE_VIEW、WITH_DEPTH_TRT、WITH_PLANNER 等选项。升级源码后请重新构建。训练依赖与 C++ 运行环境分开。
+在仓库根目录执行以下命令。需要已有的 CUDA、TensorRT、OpenCV、Assimp、标定和引擎文件。沿用当前 Release 构建及 WITH_FREE_VIEW、WITH_DEPTH_TRT、WITH_PLANNER 等选项。升级源码后请重新构建。训练依赖与 C++ 运行环境分开。
 
 ~~~bash
-cd /home/sevnce/project/lidar_detection_pipeline
 export CPATH=/usr/local/cuda-12.6/include:$CPATH
-cmake --build build -j4 --target lidar_app test_free_view
+cmake --build build -j4 --target driving_app test_free_view
 (cd build && ./test_free_view)
-(cd build && ./lidar_app --config ../config/visualization/pipeline_reality_v4_realtime.json)
+(cd build && ./driving_app --config ../config/visualization/pipeline_reality_v4_realtime.json)
 ~~~
 
 原生实时配置默认使用 scene-0103 和 294 深度模型，输出在 build/out/reality-v4-live/view.mp4。需有图形环境，Esc 退出，空格暂停显示，F 跟车，T 俯视，O 环绕。无显示服务时保留录像输出。重复使用相同配置会重写录像。完整建图配置为 pipeline_reality_v4.json，另有 pipeline_reality_v31_realtime.json 用来复现自适应延迟初版。
@@ -449,7 +448,7 @@ OPENBLAS_NUM_THREADS=1 python3 tools/visualization/train_scene.py \
 ~~~bash
 export CPATH=/usr/local/cuda-12.6/include:$CPATH
 cmake -S . -B build
-cmake --build build -j4 --target lidar_app test_free_view
+cmake --build build -j4 --target driving_app test_free_view
 (cd build && ./test_free_view)
 scene=output/continuous-80uodd3r/aligned/scene-0796
 python3 tools/visualization/replay_reality.py "$scene" --version 20
@@ -516,7 +515,7 @@ python3 tools/nuscenes/free_view_depth.py ~/dataset/nuscenes/prepared/scene-0103
     --out data/replay/free_view/depth --surface-dir data/replay/free_view/quality \
     --size 518 --stride 10 --device cuda
 cd build
-./lidar_app --config ../config/visualization/pipeline_gaussian_replay.json
+./driving_app --config ../config/visualization/pipeline_gaussian_replay.json
 ```
 
 无 GPU 时将 `--device cuda` 换成 `--device cpu`。仅需旧版补点时可省略 `--surface-dir`。该目录对应 `gaussian_map` 的 `surface_dir`，每个六位帧号对应一张 16 位单通道 PNG，按清单中的相机顺序纵向拼接各路相机的 Z 深度（厘米），0 表示无效。scene-0103 的六路输入对应 400 × 1350。请勿混用不同场景或相机顺序的缓存。
@@ -539,7 +538,7 @@ cd build
 ## 验证
 
 ```bash
-cmake --build build --target lidar_app test_free_view -j4
+cmake --build build --target driving_app test_free_view -j4
 ctest --test-dir build -R '^free_view$' --output-on-failure
 # 依赖 scene-0103 和 FlashOCC TensorRT 双引擎，输出写入临时目录
 bash tests/acceptance/verify_free_view.sh

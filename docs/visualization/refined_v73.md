@@ -7,14 +7,14 @@ V7.3 复用 [V7.2 导出的 RVGS 场景](native_v72.md)，沿用 C++ 和 CUDA �
 以下示例在仓库根目录执行，要求已经准备好 `full` 构建和 `scene-0103` 的连续数据。模型路径可替换为同一录制序列的其他 RVGS 文件。回放工具要求输出目录尚不存在。
 
 ```bash
-cmake --build build --target lidar_app -j4
+cmake --build build --target driving_app -j4
 scene=data/replay/continuous/scene-0103
 model=output/v72/scene.rvgs
 python tools/visualization/replay_reality.py "$scene" --fast --native --capture-clock \
   --gaussian-scene "$model" --gaussian-refine --out output/v73/demo
 
 # 也可以复用上一步生成的绝对路径配置，直接打开 C++ 交互窗口
-(cd build && ./lidar_app --config ../output/v73/demo/run.json --interactive)
+(cd build && ./driving_app --config ../output/v73/demo/run.json --interactive)
 ```
 
 首次运行也可直接在 Python 命令后加 `--interactive`。左键旋转，滚轮缩放，`F` 跟车，`T` 俯视，`V` 切换占用视图，`Esc` 退出。去掉 `--gaussian-refine` 并换用新输出目录即可复测 V7.2。

@@ -1,6 +1,6 @@
 # 在线导航运行链路
 
-[在线导航配置](../../config/integrated/pipeline_online_navigation.json)把点云分发、相机占用、融合、历史定位、目标跟踪、运动预测、静态代价地图、时空规划、安全控制和控制遥测接入同一条 `lidar_app` 流水线。车辆控制路径与 3DGS 显示分支保持独立，显示负载不改变规划和控制结果。
+[在线导航配置](../../config/integrated/pipeline_online_navigation.json)把点云分发、相机占用、融合、历史定位、目标跟踪、运动预测、静态代价地图、时空规划、安全控制和控制遥测接入同一条 `driving_app` 流水线。车辆控制路径与 3DGS 显示分支保持独立，显示负载不改变规划和控制结果。
 
 ```text
 LiDAR / 相机帧
@@ -30,7 +30,7 @@ FlashOCC + 融合占用 ──→ 跟踪与预测 ──→ 静态代价地图 �
 从仓库根目录运行在线链路：
 
 ```bash
-(cd build && ./lidar_app --async --queue 1 \
+(cd build && ./driving_app --async --queue 1 \
   --config ../config/integrated/pipeline_online_navigation.json)
 ```
 
@@ -48,7 +48,7 @@ FlashOCC + 融合占用 ──→ 跟踪与预测 ──→ 静态代价地图 �
 纯控制配置不启动高斯建图和视频编码，避免显示负载影响车辆控制链路。需要查看画面时使用[在线导航可视化配置](../../config/integrated/pipeline_online_navigation_view.json)。它在同一条控制链上增加 `gaussian_map`、`temporal_occupancy_map` 和 `free_view_visualizer`：
 
 ```bash
-(cd build && ./lidar_app --async --queue 1 \
+(cd build && ./driving_app --async --queue 1 \
   --config ../config/integrated/pipeline_online_navigation_view.json)
 ```
 
@@ -102,11 +102,11 @@ p_sim = inverse(T_world_sim) * T_world_lidar * p_recorded
 运行默认闭环配置。
 
 ```bash
-(cd build && ./lidar_app --async --queue 1 \
+(cd build && ./driving_app --async --queue 1 \
   --config ../config/integrated/pipeline_closed_loop_navigation.json)
 ```
 
-自行设置全局地图坐标系中的起点和终点可以使用封装脚本。该脚本先在 SQLite 地图上生成 A* 路线，选择空间位置最近的录制帧作为相机和占用回放起点，生成闭环 JSON 并启动 `lidar_app`。
+自行设置全局地图坐标系中的起点和终点可以使用封装脚本。该脚本先在 SQLite 地图上生成 A* 路线，选择空间位置最近的录制帧作为相机和占用回放起点，生成闭环 JSON 并启动 `driving_app`。
 
 ```bash
 python3 tools/closed_loop/run_closed_loop.py \

@@ -6,7 +6,7 @@ Git 标签 `reality-v6-baseline` 保留原版 V6。默认回放继续使用 V6�
 
 ## 准备连续输入
 
-从仓库根目录执行，需要已编译的 full 版 `build/lidar_app`、原有 V6 TensorRT 模型、完整 nuScenes mini 的 samples、sweeps 和标注。命令使用新的输出目录，避免覆盖已有回放。
+从仓库根目录执行，需要已编译的 full 版 `build/driving_app`、原有 V6 TensorRT 模型、完整 nuScenes mini 的 samples、sweeps 和标注。命令使用新的输出目录，避免覆盖已有回放。
 
 ```bash
 python tools/nuscenes/prepare_continuous.py --root ~/dataset/nuscenes --scene scene-0103

@@ -1,6 +1,6 @@
 {
     "pipeline": {
-        "id": "lidar_detection_pipeline"
+        "id": "autonomous_driving_stack"
     },
     "nodes": [
         {

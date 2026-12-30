@@ -21,7 +21,7 @@ run_case() {
     local out_dir="$5"
 
     set +e
-    timeout 180 ./lidar_app --config "$config" >"$log_file" 2>&1
+    timeout 180 ./driving_app --config "$config" >"$log_file" 2>&1
     local app_rc=$?
     set -e
 
@@ -45,7 +45,7 @@ run_case() {
     fi
 
     if [[ "$app_rc" -ne 0 ]]; then
-        echo "FAIL: $name lidar_app exited with $app_rc (log: $log_file)" >&2
+        echo "FAIL: $name driving_app exited with $app_rc (log: $log_file)" >&2
         tail -n 80 "$log_file" >&2 || true
         return 1
     fi

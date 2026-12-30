@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(lidar_detection_pipeline VERSION 1.0.0 LANGUAGES CXX)
+project(autonomous_driving_stack VERSION 1.0.0 LANGUAGES CXX)
 include(CTest)
 include(CMakeDependentOption)
 include(cmake/RuntimePaths.cmake)

@@ -80,7 +80,7 @@ def replay(build, source, directory, mode, compare=False):
     log = directory / "run.log"
     with log.open("w") as out:
         subprocess.run(
-            [str(build / "lidar_app"), "--config", str(path), "--async"],
+            [str(build / "driving_app"), "--config", str(path), "--async"],
             cwd=build,
             stdout=out,
             stderr=subprocess.STDOUT,

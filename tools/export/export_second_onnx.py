@@ -9,7 +9,7 @@ that will be implemented as TensorRT plugins.
 Usage:
   cd /path/to/OpenPCDet/tools && \\
   PYTHONPATH=/usr/lib/python3.10/dist-packages python3 \\
-    /path/to/lidar_detection_pipeline/tools/export/export_second_onnx.py
+    /path/to/autonomous-driving-stack/tools/export/export_second_onnx.py
 """
 
 from pathlib import Path

@@ -24,6 +24,8 @@
 
 [V8.0 静态高斯几何与纹理拟合](docs/visualization/static_v80.md)使用激光局部平面和相机图像梯度优化已有 RVGS 的静态层，保留动态实例。C++ 继续使用 V7.9 渲染器，切换模型文件即可对照。
 
+[V8.1 至 V8.3 分层高斯重建](docs/visualization/layered_v83.md)按曝光时间对齐动态目标，在静态高斯预算内增密，并联合拟合车辆外观与六自由度位姿。FreeView 兼容 RVGS v1 和 v2，回放脚本可用 `--perception` 叠加在线占用、跟踪和规划结果。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

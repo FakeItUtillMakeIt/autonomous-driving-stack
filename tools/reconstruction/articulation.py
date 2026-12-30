@@ -20,10 +20,32 @@ else:
     from refine_actors import Recording
 
 
+def joint_transforms(joints, parents, rotvec):
+    """Local SMPL axis angles to rest-to-posed matrices in the RVGS actor frame."""
+    if (joints.shape != (24, 3) or parents.shape != (24,) or parents.dtype.kind not in 'iu'
+            or parents[0] != -1 or rotvec.ndim != 3 or rotvec.shape[1:] != (24, 3)
+            or not len(rotvec) or not np.isfinite(joints).all() or not np.isfinite(rotvec).all()):
+        raise ValueError('Invalid SMPL joint recording')
+    rotations = Rotation.from_rotvec(rotvec.reshape(-1, 3)).as_matrix().reshape(-1, 24, 3, 3)
+    matrices = np.empty((len(rotvec), 24, 3, 4))
+    for j, parent in enumerate(parents):
+        pivot = joints[j]
+        if j:
+            if not 0 <= parent < j:
+                raise ValueError('Expected parents before their child joints')
+            anchor = matrices[:, parent]
+            rotations[:, j] = anchor[:, :, :3] @ rotations[:, j]
+            pivot = anchor[:, :, :3] @ pivot + anchor[:, :, 3]
+        matrices[:, j, :, :3] = rotations[:, j]
+        matrices[:, j, :, 3] = pivot - rotations[:, j] @ joints[j]
+    return matrices
+
+
 def skin(xyz, vertices, weights, transforms):
     """Nearest template skin weights and per-joint rest-to-posed transforms in actor space."""
     if (vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices)
-            or weights.shape != (len(vertices), 24) or transforms.shape[1:] != (24, 3, 4)
+            or weights.shape != (len(vertices), 24) or transforms.ndim != 4
+            or not np.isfinite(vertices).all() or transforms.shape[1:] != (24, 3, 4)
             or not np.isfinite(transforms).all() or not np.allclose(weights.sum(1), 1, atol=.001)
             or np.any(weights < 0)):
         raise ValueError('Invalid SMPL template or skinning matrices')
@@ -151,14 +173,18 @@ def bake(args):
                 body = local[(labels == actor) & (local[:, 2] > .1)]
                 if len(body) >= 4:
                     rider[actor].append((int(model.times[i]), np.median(body, axis=0)))
+    smpl_actors = []
     for actor in np.unique(ids):
         group = ids == actor
         smpl = args.smpl/f'{actor}.npz' if args.smpl else None
         if model.layers[actor] == 2 and smpl and smpl.is_file():
             with np.load(smpl, allow_pickle=False) as data:
-                if not np.array_equal(model.times, data['times_ns']) or len(data['transforms']) != len(frames):
+                transforms = (data['transforms'] if 'transforms' in data else
+                              joint_transforms(data['joints'], data['parents'], data['rotvec']))
+                if not np.array_equal(model.times, data['times_ns']) or len(transforms) != len(frames):
                     raise ValueError('SMPL recording mismatch')
-                offsets[:, group] = skin(xyz[group], data['vertices'], data['weights'], data['transforms'])
+                offsets[:, group] = skin(xyz[group], data['vertices'], data['weights'], transforms)
+                smpl_actors.append(int(actor))
         elif model.layers[actor] == 2:
             angles = np.zeros((len(frames), 2, 4))
             for (a, side, part), values in joints.items():
@@ -172,6 +198,8 @@ def bake(args):
             delta = interpolate(model.times, [(t, v-center) for t, v in rider[actor]])
             weight = np.clip((xyz[group, 2]+.12)/.65, 0, 1)
             offsets[:, group] = delta[:, None].clip(-.12, .12)*weight[None, :, None]
+    if args.smpl and not smpl_actors:
+        raise ValueError('No matching pedestrian ID in supplied SMPL directory')
     offsets[~model.poses[:, ids, 3:].any(2)] = 0
     if not np.isfinite(offsets).all():
         raise ValueError('Non-finite actor deformation')
@@ -181,7 +209,8 @@ def bake(args):
         raise ValueError('No observed articulation. Supply keypoints or aligned SMPL data.')
     report = {name: int(np.sum(active & (model.layers[ids] == layer))) for name, layer in
               [('pedestrian_splats', 2), ('rider_splats', 3)]}
-    report.update(joint_measurements=sum(map(len, joints.values())), rider_scans=sum(map(len, rider.values())))
+    report.update(smpl_actors=smpl_actors, clipped_offsets=int((np.abs(offsets) > 127/400).any(2).sum()),
+                  joint_measurements=sum(map(len, joints.values())), rider_scans=sum(map(len, rider.values())))
     args.out.mkdir(parents=True, exist_ok=False)
     with (args.out/'motion.bin').open('xb') as file:
         file.write(struct.pack('<8s3I', b'RVART001', len(frames), len(model.ids), int(active.sum())))

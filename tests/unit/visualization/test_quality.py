@@ -12,6 +12,8 @@ try:
     import numpy as np
     import torch
 
+    from tools.reconstruction.articulation import interpolate, joint_transforms, limbs, skin
+    from tools.reconstruction.environment import directions, fit
     from tools.reconstruction.compare_quality import luma_ssim, paired
     from tools.reconstruction.dataset import observations
     from tools.reconstruction.export_native import export
@@ -30,6 +32,54 @@ except ModuleNotFoundError as error:
 
 
 class Quality(unittest.TestCase):
+    def test_smpl_local_rotations_propagate_from_parent_pivots(self):
+        joints = np.zeros((24, 3))
+        joints[:, 0] = np.arange(1, 25)
+        parents = np.arange(-1, 23)
+        angles = np.zeros((2, 24, 3))
+        angles[1, :2, 2] = np.pi/2
+        frames = joint_transforms(joints, parents, angles)
+        np.testing.assert_allclose(frames[0], np.tile(np.eye(3, 4), (24, 1, 1)))
+        # Root remains at (1, 0), child moves to (1, 1), grandchild to (0, 1).
+        np.testing.assert_allclose(frames[1, 2] @ [3., 0., 0., 1.], [0., 1., 0.], atol=1.e-8)
+        parents[4] = 5
+        with self.assertRaises(ValueError):
+            joint_transforms(joints, parents, angles)
+
+    def test_smpl_blends_local_transforms_and_rejects_bad_weights(self):
+        points = np.array([[0., 1., 2.], [0., 1., 0.]])
+        weights = np.zeros((2, 24))
+        weights[:, :2] = [[.25, .75], [1, 0]]
+        frames = np.tile(np.eye(3, 4), (2, 24, 1, 1))
+        frames[1, 1, 0, 3] = .2
+        delta = skin(points, points, weights, frames)
+        np.testing.assert_allclose(delta[1, :, 0], [.15, 0])
+        np.testing.assert_allclose(delta[0], 0)
+        with self.assertRaises(ValueError):
+            skin(points, points, weights*.4, frames)
+
+    def test_deformation_locality_and_missing_evidence(self):
+        angles = np.zeros((2, 4))
+        angles[0, 0] = .4
+        offsets = limbs(np.array([[0., .1, -.6], [0., -.1, -.6], [0., 0., .7]]), angles)
+        self.assertGreater(np.linalg.norm(offsets[0]), .05)
+        np.testing.assert_allclose(offsets[1:], 0)
+        values = interpolate([0, 100000000, 800000000], [(0, np.ones(3)), (200000000, np.zeros(3))], limit_ms=200)
+        np.testing.assert_allclose(values[:, 0], [1, .5, 0])
+
+    def test_environment_rejects_downward_rays_and_limits_color_gains(self):
+        k = np.array([[2., 0, 1], [0, 2, 1], [0, 0, 1]])
+        view = np.eye(4)
+        view[:3, :3] = [[0, -1, 0], [0, 0, -1], [1, 0, 0]]
+        slots, valid = directions(k, view, 2, 2)
+        self.assertTrue(valid[0].all())
+        self.assertFalse(valid[1].any())
+        samples = [(0, 0, slots[valid], np.full((2, 3), .5), np.ones(2))]
+        maps, gains = fit(samples, 2)
+        self.assertTrue((maps[0, slots[valid], 3] > 0).all())
+        self.assertFalse(maps[1].any())
+        self.assertTrue(((gains >= .88) & (gains <= 1.12)).all())
+
     def test_layer_ids_include_static_and_reject_mismatched_recordings(self):
         self.assertEqual(actor_layer('human.pedestrian.adult'), 'pedestrian')
         self.assertEqual(actor_layer('vehicle.bicycle'), 'rider')

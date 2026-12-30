@@ -283,11 +283,13 @@ template<class T> struct Buffer {
 };
 
 #include "native_pages.cuh"
+#include "native_history.cuh"
 
 class Renderer final : public NativeScene {
     std::vector<uint64_t> times;
     unsigned count,tracks,coeffs;
     StaticPages pages;
+    TextureHistory history;
     Buffer<unsigned> ids,indices[2];
     Buffer<Geometry> geometry;
     Buffer<Pose> poses,livePose;
@@ -384,6 +386,7 @@ class Renderer final : public NativeScene {
     std::mutex lock;
 public:
     Renderer(const std::string& path,const NativeOptions& options) {
+        history.enabled=options.texture_history;
         std::ifstream file(path,std::ios::binary|std::ios::ate);
         file.exceptions(std::ios::badbit|std::ios::failbit);
         const uint64_t size=file.tellg();
@@ -527,19 +530,25 @@ public:
             views.width=w; views.height=h; views.quality=quality;
             views.ground=ref.ground_height; views.count=ref.cameras;
             const size_t cells=size_t(w)*h;
-            const bool upload=!ref.upload_id || uploaded!=ref.upload_id ||
-                w!=uploadedWidth || h!=uploadedHeight || ref.cameras!=uploadedCount;
-            if(upload) uploaded=0;
-            grids.reserve(ref.cameras*cells);
-            images.reserve(ref.cameras*cells*16);
+            const bool resized=w!=uploadedWidth || h!=uploadedHeight || ref.cameras!=uploadedCount;
+            const bool upload=!ref.upload_id || uploaded!=ref.upload_id || resized ||
+                (history.enabled && history.invalidated(ref,frame,stamp));
+            const size_t batch=ref.cameras*cells;
+            const int slots=history.capacity(batch);
+            if(upload) {
+                uploaded=0;
+                if(history.enabled) history.advance(ref,slots,resized,frame,stamp);
+            }
+            grids.reserve(slots*batch);
+            images.reserve(slots*batch*16);
             owners.reserve(n);
             for(int k=0;k<ref.cameras;++k) {
                 auto& c=views.cameras[k];
                 c=ref.views[k];
                 if(environment.ptr) for(int j=0;j<3;++j) c.color_gain[j]=gains[k][2-j];
                 if(!c.bgr || !c.grid) throw std::runtime_error("Missing RGB-D camera");
-                auto* grid=grids.ptr+k*cells;
-                auto* image=images.ptr+k*cells*16;
+                auto* grid=grids.ptr+history.active*batch+k*cells;
+                auto* image=images.ptr+(history.active*batch+k*cells)*16;
                 if(upload) {
                     check(cudaMemcpyAsync(grid,c.grid,cells*sizeof(GridVertex),cudaMemcpyHostToDevice,stream));
                     check(cudaMemcpyAsync(image,c.bgr,cells*16*sizeof(uchar3),cudaMemcpyHostToDevice,stream));
@@ -549,6 +558,7 @@ public:
             }
             uploadedWidth=w; uploadedHeight=h; uploadedCount=ref.cameras;
             uploaded=ref.upload_id;
+            if(slots>1) history.select(m,views,frame,stamp);
         }
         const Pose* adjacent=nullptr;
         float fraction=0;

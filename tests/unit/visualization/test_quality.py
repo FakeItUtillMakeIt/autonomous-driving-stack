@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 try:
+    import cv2
     import numpy as np
     import torch
 
@@ -24,6 +25,7 @@ try:
     from tools.reconstruction.refine_actors import Recording, Trajectory
     from tools.reconstruction.refine_static import adapt_static, frustum, gradient_loss, plane_anchors
     from tools.reconstruction.refine_surface import SURFACE, augment, read_surface, select_points
+    from tools.reconstruction.refine_texture import align, training_paths, visibility
     from tools.reconstruction.scene import frame_model, place
     from tools.reconstruction.surface_backdrop import HEIGHT, WIDTH, shell_bins, shell_colors
     from tools.visualization.export_global_map import write_ply_header
@@ -38,6 +40,39 @@ except ModuleNotFoundError as error:
 
 
 class Quality(unittest.TestCase):
+    def test_texture_alignment_recovers_subpixel_shift_only_with_support(self):
+        k = np.array([[300., 0, 80], [0, 300., 60], [0, 0, 1]])
+        rgb = np.random.default_rng(9).random((120, 160, 3), dtype=np.float32)
+        image = cv2.warpAffine(rgb, np.float32([[1, 0, .5], [0, 1, 0]]), (160, 120))
+        valid = np.ones(rgb.shape[:2], np.float32)
+        view = np.eye(4)
+        corrected, delta = align(k, view, rgb, valid*8, valid, image, valid)
+        self.assertAlmostEqual(300*(delta[0]/8+delta[4]), .5, delta=.2)
+        self.assertTrue((abs(delta[:3]) <= .035).all())
+        self.assertTrue((abs(delta[3:]) <= .003).all())
+        np.testing.assert_allclose(corrected[:3, 3], delta[:3])
+        for mask, target in [(valid*0, image), (valid, image*0), (valid, rgb)]:
+            unchanged, delta = align(k, view, rgb, valid*8, valid, target, mask)
+            np.testing.assert_array_equal(unchanged, view)
+            np.testing.assert_array_equal(delta, 0)
+
+    def test_texture_rejects_occlusions_and_repeated_holdout_exposures(self):
+        alpha = torch.ones(32, 32)
+        depth = alpha*8
+        depth[:, 16:] = 14
+        mask, measured = alpha.clone(), alpha*0
+        mask[6, 6] = 0
+        measured[24, 24] = 4
+        valid = visibility(alpha, depth, mask, measured)
+        self.assertEqual(valid[24, 6], 1)
+        self.assertEqual(valid[6, 8], 0)
+        self.assertEqual(valid[24, 23], 0)
+        self.assertEqual(valid[15, 13], 0)
+        frames = [dict(cameras=[dict(name=name, timestamp=t, image=name+str(t))
+                                for name, t in zip(('a', 'b'), times)])
+                  for times in [(1, 1), (1, 2), (3, 2)]]
+        self.assertEqual(training_paths(Path('.'), frames, 2), [Path('b1'), Path('a3')])
+
     def test_stereo_baselines_and_independent_depth_agreement(self):
         eyes = np.zeros((8, 3))
         eyes[:, 0] = [-5, -2.6, -1, 0, .1, .95, 2.62, 5]

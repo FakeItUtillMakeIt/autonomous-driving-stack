@@ -311,6 +311,9 @@ TEST(FreeView, NativeHistoryRejectsDiscontinuitiesAndPreservesFacadeDepth) {
         ASSERT_TRUE(out.good());
     }
     auto renderer=loadNativeScene(path.string());
+    NativeOptions options;
+    options.texture_history=true;
+    auto textured=loadNativeScene(path.string(),options);
     std::filesystem::remove(path);
     MeshView m{41,41,40,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
     cv::Mat3b image(41,41),photo(160,160);
@@ -369,6 +372,36 @@ TEST(FreeView, NativeHistoryRejectsDiscontinuitiesAndPreservesFacadeDepth) {
     EXPECT_GT(center(0),base);
     for(auto& p:grid) p.pad=SurfaceVertex::Smooth;
     EXPECT_EQ(center(0),base);
+    renderer=textured;
+    auto remember=[&](int frame) {
+        photo(80,80)=cv::Vec3b::all(148);
+        center(frame);
+        photo.setTo(cv::Scalar::all(128));
+    };
+    remember(0);
+    ref.upload_id=2;
+    const int transferred=center(1);
+    EXPECT_EQ(center(1),transferred);
+    ref.reset=true;
+    const int cleared=center(1);
+    EXPECT_GT(transferred,cleared);
+    ref.reset=false;
+    ref.upload_id=0;
+    for(auto& p:grid) p.pad=SurfaceVertex::Traffic;
+    remember(0);
+    for(auto& p:grid) p.pad=SurfaceVertex::Smooth;
+    EXPECT_EQ(center(1),cleared);
+    grid[20*40+19].camera_z=4;
+    remember(0);
+    grid[20*40+19].camera_z=8;
+    EXPECT_EQ(center(1),cleared);
+    remember(0);
+    ++ref.pose_source;
+    EXPECT_EQ(center(1),cleared);
+    remember(2);
+    EXPECT_EQ(center(3),cleared);
+    remember(2);
+    EXPECT_EQ(center(0),cleared);
     ref.quality=80;
     EXPECT_THROW(center(0),std::runtime_error);
 }

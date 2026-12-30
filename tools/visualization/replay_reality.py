@@ -62,6 +62,8 @@ def main():
                         help="Continue an existing SQLite map in a new output directory")
     parser.add_argument("--incremental-map", action="store_true",
                         help="Persist measured RGB and occupancy tiles and render rolling surface splats")
+    parser.add_argument("--texture-history", action="store_true",
+                        help="Reproject recent static RGB-D observations into native quality 79")
     parser.add_argument("--live-actors", action="store_true", help="Drive RVGS v2 actors from current tracks")
     parser.add_argument("--static-budget", type=int, help="GPU static page budget, rounded down to 4096")
     parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
@@ -223,6 +225,10 @@ def main():
         m.update(dense_splat_budget=24000, dense_keyframes=3)
         v.update(render3d_width=1280, render3d_height=720, view3d_environment_height=432,
                  view3d_delay_ms=210, view3d_adaptive_delay=False, view3d_history=4)
+    if args.texture_history:
+        if args.gaussian_quality != 79:
+            parser.error("--texture-history requires --gaussian-quality 79")
+        v["view3d_texture_history"]=True
     if args.live_actors:
         if (args.gaussian_quality or 0)<76 or not m.get("use_tracks"):
             parser.error("--live-actors requires tracking and --gaussian-quality >=76")

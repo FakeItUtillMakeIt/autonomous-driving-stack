@@ -5,6 +5,8 @@ struct Views {
     int count,width,height,quality;
     float ground;
     NativeCamera cameras[6];
+    int history;
+    NativeCamera past[3];
     const uchar4* env;
     unsigned envWidth,envHeight;
     float mix;
@@ -89,6 +91,52 @@ __device__ float3 facadeColor(const NativeCamera& c,float u,float v,int w,int h,
     return plus(rgb,high,gain);
 }
 
+// Historical exposures can see surfaces outside the current camera footprint.
+// Require a continuous depth neighborhood and a compatible static appearance.
+__device__ float3 historyColor(const Views& views,float3 point,float3 ray,float3 color) {
+    const int w=views.width,h=views.height;
+    float3 sum{};
+    float best=0,total=0;
+    for(int k=0;k<views.history;++k) {
+        const auto& c=views.past[k];
+        const float3 q={point.x-c.eye[0],point.y-c.eye[1],point.z-c.eye[2]};
+        float u,v,d;
+        if(!projectCamera(c,q,w,h,u,v,d) || d<2 || d>48) continue;
+        const float border=fminf(fminf(u,4*w-1-u),fminf(v,4*h-1-v));
+        if(border<6) continue;
+        const auto* cell=c.grid+int(v*.25f)*w+int(u*.25f);
+        const float tolerance=.18f+.058f*d;
+        float conf=sat(1.7f*(1-fabsf(cell->camera_z-d)/tolerance));
+        if(conf<=0 || cell->pad==1 || cell->pad==3 || cell->pad==8 || cell->pad==9) continue;
+        const int offsets[]={-1,1,-w,w};
+        for(int j=0;j<4;++j) {
+            const auto& p=cell[offsets[j]];
+            if(p.pad==3 || p.pad==8 || p.pad==9 || !(fabsf(p.camera_z-d)<tolerance)) conf=0;
+        }
+        if(conf<=0) continue;
+        const float cosine=(q.x*ray.x+q.y*ray.y+q.z*ray.z)*
+            rsqrtf((q.x*q.x+q.y*q.y+q.z*q.z)*(ray.x*ray.x+ray.y*ray.y+ray.z*ray.z));
+        const auto tex=sampleCamera(c,u,v,4*w);
+        conf*=sat((cosine-.88f)*10)*sat(border/50)*sat((85.f-diff(tex,color))/54.f);
+        if(conf<.08f) continue;
+        // Reuse the local contrast, not an entire patch of older illumination.
+        float3 mean{};
+        mean=plus(mean,sampleCamera(c,u-3,v,4*w),.25f);
+        mean=plus(mean,sampleCamera(c,u+3,v,4*w),.25f);
+        mean=plus(mean,sampleCamera(c,u,v-3,4*w),.25f);
+        mean=plus(mean,sampleCamera(c,u,v+3,4*w),.25f);
+        const float detail=diff(tex,mean);
+        const float scale=fminf(1.f,15.f/fmaxf(1.f,detail));
+        const float3 high=plus(tex,mean,-1);
+        const float3 adjusted=plus(color,plus(tex,color,-1),.20f*sat(detail/8));
+        best=fmaxf(best,conf);
+        total+=conf*conf;
+        sum=plus(sum,plus(adjusted,high,.85f*scale),conf*conf);
+    }
+    if(total<=0) return color;
+    return plus(times3(color,1-.67f*best),sum,.67f*best/total);
+}
+
 __global__ void texturePass(MeshView m,Views views,const float* depth,const unsigned char* transmission,
                             const unsigned* owners,const Pose* poses,const Pose* adjacent,float fraction,
                             uchar3* pixels) {
@@ -142,6 +190,10 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
             const float weight=(id ? .38f : .46f)*best;
             color=plus(times3(color,1-weight),sum,weight/total);
         }
+    }
+    if(views.history && !id && t<.08f && z>2 && z<48) {
+        const float d=facadeDepth(m,i,depth,owners);
+        color=historyColor(views,plus(eye,ray,d),ray,color);
     }
     // Sky is translation invariant. For distant scenery, intersect a ground
     // plane or use a finite shell. Feather only compatible camera observations.

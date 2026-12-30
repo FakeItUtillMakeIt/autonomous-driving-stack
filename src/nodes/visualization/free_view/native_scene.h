@@ -61,7 +61,7 @@ public:
 struct NativeOptions {
     std::string environment,motion;
     unsigned static_budget=0;
-    bool live=false;
+    bool live=false, texture_history=false;
 };
 
 std::shared_ptr<NativeScene> loadNativeScene(const std::string& path,const NativeOptions& options={});

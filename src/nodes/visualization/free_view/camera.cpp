@@ -77,7 +77,11 @@ Camera::Camera(const nlohmann::json& j) {
         throw std::invalid_argument("unknown view3d_mode");
     follow = j.value("view3d_follow_ego", mode!="world");
     rotating = j.value("view3d_auto_rotate", mode=="orbit");
-    if (!scene.empty()) native_scene=loadNativeScene(scene);
+    NativeOptions options;
+    options.environment=j.value("view3d_environment_file","");
+    if (!options.environment.empty() && (!gaussian_refine || gaussian_quality<76))
+        throw std::invalid_argument("Learned environment requires native quality >= 76");
+    if (!scene.empty()) native_scene=loadNativeScene(scene,options);
 }
 
 void Camera::rotate(float dx, float dy) {

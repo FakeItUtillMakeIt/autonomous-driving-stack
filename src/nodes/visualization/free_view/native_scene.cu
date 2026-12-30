@@ -272,14 +272,41 @@ class Renderer final : public NativeScene {
     Buffer<uchar3> images;
     uint64_t uploaded=0;
     int uploadedWidth=0,uploadedHeight=0,uploadedCount=0;
-    Buffer<uchar4> roadTexels;
+    Buffer<uchar4> roadTexels,environment;
+    float gains[6][3]{};
+    unsigned envWidth=0,envHeight=0,envStep=0;
+
+    void loadEnvironment(const std::string& path) {
+        std::ifstream file(path,std::ios::binary|std::ios::ate);
+        file.exceptions(std::ios::badbit|std::ios::failbit);
+        const auto size=uint64_t(file.tellg());
+        file.seekg(0);
+        char magic[8];
+        unsigned dims[4];
+        file.read(magic,8);
+        file.read(reinterpret_cast<char*>(dims),sizeof(dims));
+        envWidth=dims[1]; envHeight=dims[2]; envStep=dims[3];
+        if(std::memcmp(magic,"RVENV001",8) || dims[0]!=times.size() || !envStep ||
+           !envWidth || !envHeight || envWidth>4096 || envHeight>2048)
+            throw std::runtime_error("Invalid RVGS environment dimensions");
+        const size_t cells=((times.size()-1)/envStep+2)*envWidth*envHeight;
+        if(cells>64000000 || size!=24+8*times.size()+sizeof(gains)+cells*4)
+            throw std::runtime_error("Invalid RVGS environment size");
+        std::vector<uint64_t> clock(times.size());
+        file.read(reinterpret_cast<char*>(clock.data()),clock.size()*8);
+        if(clock!=times) throw std::runtime_error("Environment capture mismatch");
+        file.read(reinterpret_cast<char*>(gains),sizeof(gains));
+        for(auto& gain:gains) for(float v:gain)
+            if(!(v>=.5f && v<=2)) throw std::runtime_error("Invalid exposure gain");
+        environment.read(file,cells);
+    }
     Buffer<unsigned char> residual;
     Buffer<float> depth;
     Buffer<unsigned char> scratch;
     cudaStream_t stream=nullptr;
     std::mutex lock;
 public:
-    explicit Renderer(const std::string& path) {
+    Renderer(const std::string& path,const NativeOptions& options) {
         std::ifstream file(path,std::ios::binary|std::ios::ate);
         file.exceptions(std::ios::badbit|std::ios::failbit);
         const uint64_t size=file.tellg();
@@ -335,6 +362,7 @@ public:
             }
             check(cudaMemcpy(poses.ptr+start,batch.data(),n*sizeof(Pose),cudaMemcpyHostToDevice));
         }
+        if(!options.environment.empty()) loadEnvironment(options.environment);
         geometry.read(file,count);
         sh.read(file,count*coeffs);
         screen.reserve(count); bins.reserve(count); ends.reserve(count);
@@ -370,6 +398,11 @@ public:
             const int w=ref.grid_width,h=ref.grid_height;
             if(ref.cameras>6 || w<2 || h<2 || w>1024 || h>1024 || !(ref.ground_height>0))
                 throw std::runtime_error("Invalid camera projection batch");
+            if(environment.ptr) {
+                views.env=environment.ptr+(frame/envStep)*envWidth*envHeight;
+                views.envWidth=envWidth; views.envHeight=envHeight;
+                views.mix=float(frame%envStep)/envStep;
+            }
             views.width=w; views.height=h; views.quality=quality;
             views.ground=ref.ground_height; views.count=ref.cameras;
             const size_t cells=size_t(w)*h;
@@ -382,6 +415,7 @@ public:
             for(int k=0;k<ref.cameras;++k) {
                 auto& c=views.cameras[k];
                 c=ref.views[k];
+                if(environment.ptr) for(int j=0;j<3;++j) c.color_gain[j]=gains[k][2-j];
                 if(!c.bgr || !c.grid) throw std::runtime_error("Missing RGB-D camera");
                 auto* grid=grids.ptr+k*cells;
                 auto* image=images.ptr+k*cells*16;
@@ -503,7 +537,7 @@ public:
 };
 } // namespace
 
-std::shared_ptr<NativeScene> loadNativeScene(const std::string& path) {
-    return std::make_shared<Renderer>(path);
+std::shared_ptr<NativeScene> loadNativeScene(const std::string& path,const NativeOptions& options) {
+    return std::make_shared<Renderer>(path,options);
 }
 } // namespace lidar_core::nodes::view

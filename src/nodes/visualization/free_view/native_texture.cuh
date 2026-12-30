@@ -5,6 +5,9 @@ struct Views {
     int count,width,height,quality;
     float ground;
     NativeCamera cameras[6];
+    const uchar4* env;
+    unsigned envWidth,envHeight;
+    float mix;
 };
 
 __device__ float sat(float x) { return fminf(1.f,fmaxf(x,0.f)); }
@@ -26,7 +29,7 @@ __device__ float3 sampleCamera(const NativeCamera& c,float u,float v,int width) 
     sum=plus(sum,toFloat(p[1]),x*(1-y));
     sum=plus(sum,toFloat(p[width]),(1-x)*y);
     sum=plus(sum,toFloat(p[width+1]),x*y);
-    return times3(sum,c.gain);
+    return {sum.x*c.gain*c.color_gain[0],sum.y*c.gain*c.color_gain[1],sum.z*c.gain*c.color_gain[2]};
 }
 
 __device__ bool projectCamera(const NativeCamera& c,float3 v,int w,int h,float& u,float& y,float& z) {
@@ -187,7 +190,20 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
             far=plus(far,sample,weight);
             fw+=weight;
         }
-        const auto bg=sw>0 ? times3(sky,1/sw) : fw>0 ? times3(far,1/fw) : fallback;
+        auto bg=sw>0 ? times3(sky,1/sw) : fw>0 ? times3(far,1/fw) : fallback;
+        if(views.env) {
+            const int w=views.envWidth,h=views.envHeight;
+            const int u=int((atan2f(ray.y,ray.x)*.159154943f+.5f)*w)%w;
+            const int v=int((atan2f(ray.z,hypotf(ray.x,ray.y))+.16f)*h);
+            if(v>=0 && v<h && u>=0) {
+                const uchar4 p=views.env[v*w+u],q=views.env[(v+h)*w+u];
+                const float a=(1-views.mix)*p.w/255.f,b=views.mix*q.w/255.f;
+                // Prefer live rays for well-supported occlusion boundaries.
+                const float weight=sw>0 ? .36f : fw>0 ? .22f : .95f;
+                const float3 learned={a*p.x+b*q.x,a*p.y+b*q.y,a*p.z+b*q.z};
+                bg=plus(times3(bg,1-weight*(a+b)),learned,weight);
+            }
+        }
         color=plus(color,bg,t);
     }
     pixels[i]=toByte(color);

@@ -5,6 +5,7 @@
 namespace lidar_core::nodes::view {
 
 struct NativeCamera {
+    float color_gain[3]{1,1,1};
     float rays[9]{}, eye[3]{}, gain=1;
     const unsigned char* bgr=nullptr;
     const GridVertex* grid=nullptr;
@@ -37,6 +38,10 @@ public:
                         const NativeRefinement* refinement=nullptr) = 0;
 };
 
-std::shared_ptr<NativeScene> loadNativeScene(const std::string& path);
+struct NativeOptions {
+    std::string environment;
+};
+
+std::shared_ptr<NativeScene> loadNativeScene(const std::string& path,const NativeOptions& options={});
 
 } // namespace lidar_core::nodes::view

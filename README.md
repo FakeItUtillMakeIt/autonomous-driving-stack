@@ -24,6 +24,22 @@
 
 [V8.0 静态高斯几何与纹理拟合](docs/visualization/static_v80.md)使用激光局部平面和相机图像梯度优化已有 RVGS 的静态层，保留动态实例。C++ 继续使用 V7.9 渲染器，切换模型文件即可对照。
 
+[V8.1 至 V8.3 分层高斯重建](docs/visualization/layered_v83.md)按曝光时间对齐动态目标，在静态高斯预算内增密，并联合拟合车辆外观与六自由度位姿。FreeView 兼容 RVGS v1 和 v2，回放脚本可用 `--perception` 叠加在线占用、跟踪和规划结果。
+
+[V8.4 至 V9.0 分层实景与在线建图](docs/visualization/layered_v90.md)支持远景和曝光拟合、行人及骑行目标形变、GPU 静态分块加载和在线跟踪驱动。无需预建高斯的模式可用 `--fast --incremental-map --online-balanced --perception` 运行，分层模式还可加载同一录制的 RVGS v2。两种模式都支持持久化和继续融合地图。
+
+[V9.1 语义 RGB 地图与高斯重建](docs/visualization/surface_v91.md)使用实测彩色点云增密现有静态层，导出标准 3DGS PLY、带远景的展示版及 C++ 分层模型。
+
+[V9.2 多视角补全建筑立面](docs/visualization/multiview_v92.md)使用相邻相机曝光估计深度，按跨帧一致性筛选建筑上部补点。复用 V8.3 模型，只优化新增高斯，可以跳过 V9.1 全场增密。
+
+[V9.3 历史纹理补偿](docs/visualization/texture_v93.md)可在 V9.2 上启用 `--texture-history`，将近期相机观测中的局部纹理投到静态表面。实测路侧边缘略有增强，帧间误差略有上升，默认关闭。可单独评估离线原分辨率颜色拟合。
+
+[V9.4 多视角几何校正](docs/visualization/geometry_v94.md)从 V9.2 模型出发，结合相邻帧激光深度和相机重投影误差离线优化静态高斯。scene-0103 上共同覆盖区域的深度误差降低约 5.7%，高斯数量和在线渲染流程保持不变。
+
+[V9.5 车辆实例重建](docs/visualization/vehicles_v95.md)按相机曝光时刻拟合各辆车的可见表面，利用其他物体的激光回波抑制车辆轮廓外溢。可直接加载 V9.4 模型，保留静态地图、其他实例与轨迹，生成车辆特写对比图和新的分层模型。
+
+[V9.6 车辆多视角纹理](docs/visualization/vehicle_textures_v96.md)将训练相机中的可见车身纹理按车辆坐标系保存。C++ 回放通过 `--vehicle-textures` 生成的配置加载图集，根据当前视角、遮挡和深度选择纹理。可选的 `--clear-ego` 生成单独的展示模型，清除自车轨迹内的近景漂浮点。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。

@@ -72,7 +72,7 @@ class LocalMap {
         return panel;
     }
 public:
-    bool measured_only = false;
+    bool measured_only = false, native_incremental = false, show_inset = true;
     std::shared_ptr<Scene> pair(uint64_t id, std::shared_ptr<Scene> scene,
                                std::shared_ptr<const core::TemporalOccupancyPacket> map, int size) {
         auto& pair = pending_[id];
@@ -88,6 +88,12 @@ public:
         if (ready.scene->reset_map) trail_.clear();
         ready.scene->texture_tiles = ready.map->snapshot->texture_tiles;
         const auto& anchors = ready.map->snapshot->surface_splats;
+        if(native_incremental) {
+            // Keep only the measured samples, not the full semantic snapshot, in render history.
+            ready.scene->measured=std::make_shared<Points>(anchors);
+            if(show_inset) ready.scene->inset=paint(*ready.map,size);
+            return ready.scene;
+        }
         const auto& reference = ready.map->snapshot->reference_splats;
         if (!reference.empty()) {
             auto points=std::make_shared<Points>(reference.begin(),reference.end());
@@ -111,7 +117,7 @@ public:
             ready.scene->points=std::move(combined);
             ready.scene->dense.reset();
         }
-        ready.scene->inset = paint(*ready.map,size);
+        if(show_inset) ready.scene->inset = paint(*ready.map,size);
         return ready.scene;
     }
 };

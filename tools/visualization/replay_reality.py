@@ -3,11 +3,24 @@ import argparse
 import json
 import re
 import statistics
+import sqlite3
 import subprocess
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def snapshot_map(source, destination, frame):
+    """Snapshot the previous map, including committed WAL pages. Never extend the source."""
+    with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True)) as old:
+        with closing(sqlite3.connect(destination)) as new:
+            old.backup(new)
+            meta = new.execute("SELECT version,frame FROM metadata WHERE id=1").fetchone()
+            if meta != (1, frame):
+                raise ValueError("Map version or coordinate frame mismatch")
+            return new.execute("SELECT coalesce(max(run),0) FROM poses").fetchone()[0]
 
 
 def main():
@@ -16,7 +29,7 @@ def main():
     parser.add_argument("--version", choices=(10,11,12,13,14,15,20,21,22,23,24,25,30,31,32,33,34,35,40,41,42,43,44,45,50,51,52,53,54,55,56,57,58,59,60), type=int, default=60)
     parser.add_argument("--native", action="store_true", help="Render the entire scene at 1280x720")
     parser.add_argument("--fast", action="store_true",
-                        help="Skip persistent map export and its visualization layer")
+                        help="Use the lightweight renderer. Add --incremental-map to keep map fusion")
     parser.add_argument("--depth518", action="store_true", help="Use the larger depth engine")
     parser.add_argument("--hd", action="store_true", help="Native 1080p with 518 depth")
     parser.add_argument("--matched", action="store_true", help="One output per input, no interpolation")
@@ -35,19 +48,43 @@ def main():
     parser.add_argument("--dump-cameras", action="store_true")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--layers", type=Path, help="Matched neural scene layers")
-    source.add_argument("--gaussian-scene", type=Path, help="Native V7.2 RVGS scene for this recording")
+    source.add_argument("--gaussian-scene", type=Path, help="Native RVGS v1, v2 or height-aligned v3 scene")
     parser.add_argument("--gaussian-background", choices=("distant", "black", "online"),
                         help="Fill unobserved regions with distant camera rays (default), black or online RGB")
     parser.add_argument("--gaussian-refine", action="store_true",
                         help="Blend depth-verified road observations and interpolate RVGS instance poses")
     parser.add_argument("--gaussian-quality", type=int, choices=range(73, 80),
                         help="Cumulative native refinement stage. For V7.5+ use the refitted vehicle RVGS.")
+    parser.add_argument("--articulation", type=Path, help="Baked nonrigid actor offsets")
+    parser.add_argument("--online-balanced", action="store_true",
+                        help="Use 768x432 environment and native HUD with online incremental mapping")
+    parser.add_argument("--resume-map", type=Path,
+                        help="Continue an existing SQLite map in a new output directory")
+    parser.add_argument("--incremental-map", action="store_true",
+                        help="Persist measured RGB and occupancy tiles and render rolling surface splats")
+    parser.add_argument("--vehicle-textures", type=Path, help="Baked vehicle-local multi-view texture atlas")
+    parser.add_argument("--static-textures", type=Path, help="Calibrated static texture atlas for aligned RVGS v3")
+    parser.add_argument("--texture-history", action="store_true",
+                        help="Reproject recent static RGB-D observations into native quality 79")
+    parser.add_argument("--live-actors", action="store_true", help="Drive layered RVGS v2/v3 actors from current tracks")
+    parser.add_argument("--static-budget", type=int, help="GPU static page budget, rounded down to 4096")
+    parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
+    parser.add_argument("--orbit-clearance", type=float, default=0,
+                        help="Fade nearby static occluders in an external follow view (0..8 metres, default off)")
+    parser.add_argument("--ego-lighting", action="store_true",
+                        help="Use surrounding light and antialias the exterior ego model")
     parser.add_argument("--temporal-covariance", action="store_true")
     parser.add_argument("--interactive", action="store_true", help="Open the native viewer, V toggles virtual view")
+    parser.add_argument("--perception", action="store_true",
+                        help="Overlay live occupancy, tracks and planning on the rendered scene")
     parser.add_argument("--virtual", action="store_true")
     args = parser.parse_args()
+    if args.resume_map and (not args.incremental_map or not args.resume_map.is_file()):
+        parser.error("--resume-map needs an existing database and --incremental-map")
+    if args.online_balanced and args.native:
+        parser.error("Choose either --online-balanced or --native")
     if args.gaussian_quality is not None:
         args.gaussian_refine=True
     if args.gaussian_refine and (not args.gaussian_scene or args.gaussian_background not in (None, "distant")):
@@ -132,7 +169,7 @@ def main():
     if args.fast:
         if (args.native and version<40) or args.hd or args.depth518 or version<21:
             parser.error("--fast requires V2.1+ and 294 depth. --fast --native requires V4.")
-        removed={"static_cloud","rolling"}
+        removed=set() if args.incremental_map else {"static_cloud","rolling"}
         config["nodes"]=[n for n in config["nodes"] if n["id"] not in removed]
         config["edges"]=[e for e in config["edges"] if not removed.intersection((e["from"],e["to"]))]
         v.update(view3d_local_map=False,view3d_environment_height=360,view3d_delay_ms=195)
@@ -180,12 +217,67 @@ def main():
             m["native_context_only"]=True
             for key in ("gaussian_network", "dense_splat_budget", "dense_keyframes", "vehicle_texture_frames"):
                 m.pop(key, None)
+    if args.incremental_map:
+        if version<58 or (args.gaussian_scene and not (args.fast and args.gaussian_refine)):
+            parser.error("--incremental-map requires V5.8+, with --fast and refinement for RVGS")
+        # Keep the asynchronous writer even with the lightweight native renderer.
+        by_id["rolling"].update(surface_budget=32768, photometric_fit=False, photometric_cuda=False,
+                                photometric_keyframes=0, texture_keyframes=0)
+        v.update(view3d_local_map=True, view3d_incremental_splats=bool(args.gaussian_scene))
+    if args.online_balanced:
+        if (not args.incremental_map or args.gaussian_scene or not args.fast or args.matched
+                or args.virtual or args.hd or args.layers or args.dump_cameras):
+            parser.error("--online-balanced needs --fast --incremental-map without a prerecorded scene")
+        m.update(dense_splat_budget=24000, dense_keyframes=3)
+        v.update(render3d_width=1280, render3d_height=720, view3d_environment_height=432,
+                 view3d_delay_ms=210, view3d_adaptive_delay=False, view3d_history=4)
+    if args.vehicle_textures:
+        if args.gaussian_quality != 79 or not args.vehicle_textures.is_file():
+            parser.error("--vehicle-textures requires an atlas file and --gaussian-quality 79")
+        v["view3d_vehicle_textures"] = str(args.vehicle_textures.resolve())
+    if args.static_textures:
+        if args.gaussian_quality != 79 or not args.static_textures.is_file():
+            parser.error("--static-textures requires an atlas file and --gaussian-quality 79")
+        v["view3d_static_textures"] = str(args.static_textures.resolve())
+    if args.texture_history:
+        if args.gaussian_quality != 79:
+            parser.error("--texture-history requires --gaussian-quality 79")
+        v["view3d_texture_history"]=True
+    if args.live_actors:
+        if (args.gaussian_quality or 0)<76 or not m.get("use_tracks"):
+            parser.error("--live-actors requires tracking and --gaussian-quality >=76")
+        v["view3d_live_actors"]=True
+    if args.static_budget is not None:
+        if not args.gaussian_scene or not 4096<=args.static_budget<=10000000:
+            parser.error("--static-budget requires RVGS and 4096..10000000 splats")
+        v["view3d_static_budget"]=args.static_budget
+    if args.articulation:
+        if not args.gaussian_refine or not args.articulation.is_file():
+            parser.error("--articulation requires native refinement and a motion file")
+        v["view3d_articulation_file"]=str(args.articulation.resolve())
+    if args.environment:
+        if (args.gaussian_quality or 0)<76 or not args.environment.is_file():
+            parser.error("--environment requires a fitted environment and --gaussian-quality >=76")
+        v["view3d_environment_file"]=str(args.environment.resolve())
     if args.azimuth is not None:
         v["view3d_azimuth"]=args.azimuth
     if args.orbit_dps is not None:
         v.update(view3d_auto_rotate=True, view3d_orbit_dps=args.orbit_dps)
+    if args.ego_lighting:
+        if not args.gaussian_refine or not v.get("view3d_vehicle_asset") or not v.get("view3d_ego_vehicle"):
+            parser.error("--ego-lighting requires a visible ego vehicle asset and native refinement")
+        v["view3d_ego_lighting"] = True
+    if args.orbit_clearance:
+        if not args.gaussian_refine or not 0 < args.orbit_clearance <= 8:
+            parser.error("--orbit-clearance needs native Gaussian refinement and 0..8 metres")
+        v["view3d_orbit_clearance"] = args.orbit_clearance
+    if args.perception:
+        v.update(view3d_perception=True, view3d_path_only=False)
     if args.virtual:
         v.update(view3d_virtual=True, view3d_perception=True)
+    previous_run = 0
+    if args.resume_map:
+        previous_run = snapshot_map(args.resume_map, dest/"map.sqlite3", by_id["rolling"]["map_frame"])
     (dest/"run.json").write_text(json.dumps(config,indent=2)+"\n")
     with (dest/"run.log").open("w") as log:
         subprocess.run([ROOT/"build/driving_app","--config","run.json"],cwd=dest,
@@ -200,6 +292,26 @@ def main():
             raise RuntimeError("Incomplete RVGS context or unexpected online decoder. Inspect "+str(dest/"run.log"))
     elif version>=20 and (len(inferred)!=len(frames) or not any(int(n) for _,n in inferred)):
         raise RuntimeError("Missing Gaussian predictions. Inspect "+str(dest/"run.log"))
+    if args.incremental_map:
+        with closing(sqlite3.connect((dest/"map.sqlite3").as_uri()+"?mode=ro", uri=True)) as db:
+            counts = {name: db.execute("SELECT count(*) FROM "+name).fetchone()[0]
+                      for name in ("tiles", "geometry_tiles", "rgb_tiles")}
+            stored = db.execute("SELECT frame,stamp_ns FROM poses WHERE run=? ORDER BY frame",
+                                (previous_run+1,)).fetchall()
+        expected = [(f["frame_id"], f["lidar_timestamp"]*1000) for f in frames]
+        if stored != expected or not all(counts.values()):
+            raise RuntimeError(f"Incomplete incremental map, {len(stored)} poses, tiles {counts}")
+        print("Global map", dict(run=previous_run+1, poses=len(stored), **counts))
+    if args.live_actors:
+        matches = re.findall(r"\[LiveActors\] frame=(\d+) tracks=(\d+) matched=(\d+) samples=(\d+)", text)
+        if [int(row[0]) for row in matches] != [frame["frame_id"] for frame in frames]:
+            raise RuntimeError("Missing live actor update")
+        print("Live tracks, matches, RGB-D samples", [sum(map(int, col)) for col in list(zip(*matches))[1:]])
+    if args.perception:
+        received = list(map(int, re.findall(r"\[Perception\] frame=(\d+) occ=true", text)))
+        if received != [frame["frame_id"] for frame in frames]:
+            raise RuntimeError("Incomplete occupancy overlay. Inspect "+str(dest/"run.log"))
+        print(f"Occupancy {len(received)}/{len(frames)}")
     for line in text.splitlines():
         if "[FreeView] maps=" in line:
             print(line)

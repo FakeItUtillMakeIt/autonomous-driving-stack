@@ -15,15 +15,15 @@ struct Camera {
     std::shared_ptr<const VehicleAsset> vehicle;
     cv::Vec3f target{0, 0, -1.25f};
     float distance = 16, azimuth = 180, elevation = 35;
-    float speed = 36;
+    float speed = 36, orbit_clearance = 0;
     int supersample = 1, environment_height=0;
     Layers layers=Layers::Off, virtual_layers=Layers::All;
-    bool ego_vehicle = false, show_inset = true, taa = false;
+    bool ego_vehicle = false, ego_lighting = false, show_inset = true, taa = false;
     std::string camera_dump, neural_layers;
     std::shared_ptr<NativeScene> native_scene;
     enum class Background { Online, Distant, Black };
     Background background=Background::Distant;
-    bool virtual_view=false, gaussian_refine=false;
+    bool virtual_view=false, gaussian_refine=false, live_actors=false, incremental=false;
     int gaussian_quality=73;
     bool follow = true, rotating = false;
 

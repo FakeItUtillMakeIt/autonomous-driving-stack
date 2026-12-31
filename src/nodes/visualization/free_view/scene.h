@@ -17,12 +17,14 @@ NeuralStats blendNeuralLayer(const cv::Mat& rgba,const cv::Mat& z,const cv::Mat1
                              cv::Mat& image,cv::Mat1f& depth);
 
 struct TemporalResolve;
+struct LiveActors;
 struct Scene {
     core::TemporalOccupancyPacket pose;
-    std::shared_ptr<const Points> points;
+    std::shared_ptr<const Points> points,measured;
     std::shared_ptr<const Points> dense;
     std::shared_ptr<const Points> reference;
     std::shared_ptr<const Perception> perception;
+    std::shared_ptr<const LiveActors> actors;
     std::shared_ptr<const CameraSurfaces> surfaces;
     std::chrono::steady_clock::time_point sample_time{};
     // Display time relative to the selected sensor snapshot. Only RVGS instances use this.

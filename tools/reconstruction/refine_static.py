@@ -1,4 +1,4 @@
-"""V8.0 offline RVGS background refinement with measured planes and RGB gradients."""
+"""Offline RVGS background refinement with measured planes and RGB gradients."""
 import argparse
 import json
 import time
@@ -72,7 +72,7 @@ def gradient_loss(residual, valid):
     return total*.5
 
 
-def step(cloud, planes, item, rate):
+def step(cloud, planes, item, rate, *, adaptive=False):
     k, view, image, mask, depth = item
     h, w = depth.shape
     k, view = gpu(k), gpu(view)
@@ -98,8 +98,38 @@ def step(cloud, planes, item, rate):
     anchor = delta.square().sum(1)+3*gap.square()
     loss = (photo+.38*gradient_loss(residual, support)+.7*geometry.sum()/measured.sum().clamp_min(1)
             +.5*anchor.mean())
+    if adaptive:
+        # Protect measured high-frequency colors when redistributing opacity.
+        measured_rgb = (residual.square().mean(2)*measured).sum()/measured.sum().clamp_min(1)
+        loss = loss+1.5*measured_rgb
     grad, = torch.autograd.grad(loss, data)
     cloud.update(idx, grad, rate)
+
+
+@torch.no_grad()
+def adapt_static(model, cloud, planes, budget):
+    """One topology change after warm-up. Retain the complete dynamic suffix."""
+    n = cloud.offset
+    if budget < n:
+        raise ValueError('Static budget below existing count')
+    count = cloud.count[:n]
+    alpha = cloud.data[:n, 10].sigmoid()
+    width = cloud.data[:n, 9].exp()
+    prune = (count >= 5) & (alpha < .09)
+    eligible = (count >= 5) & (width > .035) & (alpha > .35)
+    score = cloud.importance[:n]*width/count.clamp_min(1).sqrt()
+    limit = min(n//8, budget-n+int(prune.sum()))
+    values, rows = (score*eligible).topk(limit)
+    selected = rows[values > 1.e-6]
+    keep = torch.arange(len(cloud.ids), device=count.device)
+    keep = torch.cat((keep[:n][~prune], keep[n:]))
+    if not (~prune).any():
+        raise ValueError('Pruning would remove the entire background')
+    source, shifts = model.split_rows(cloud, selected, keep)
+    # Plane offsets are measured from each Gaussian prior, which moved during splitting.
+    planes = planes[torch.as_tensor(source[:cloud.offset], device=count.device)]
+    planes[:, 3] -= (planes[:, :3]*shifts[:cloud.offset]).sum(1)
+    return planes, dict(pruned=int(prune.sum()), split=len(selected), final_static=cloud.offset)
 
 
 def static_model(cloud):
@@ -115,19 +145,27 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--epochs', type=int, default=2)
     parser.add_argument('--holdout', type=int, default=10)
+    parser.add_argument('--static-budget', type=int,
+                        help='V8.2 align masks, prune and split once within this static count')
     args = parser.parse_args()
     if args.epochs < 1 or args.holdout < 2:
         parser.error('Expected at least one epoch and a holdout stride of at least two')
+    if args.static_budget is not None and args.epochs < 2:
+        parser.error('Splitting needs a subsequent fitting epoch')
     cv2.setNumThreads(1)
     start = time.perf_counter()
     model = Recording(args.model)
+    model.check_holdout(args.holdout)
     frames = json.loads((args.scene/'cameras.json').read_text())['frames']
     if [f['lidar_timestamp']*1000 for f in frames] != model.times.tolist():
         raise ValueError('RVGS timestamps and capture must match')
     if not (model.ids == 0).any():
         raise ValueError('No static Gaussians')
+    if args.static_budget is not None and args.static_budget < (model.ids == 0).sum():
+        parser.error('Budget must accommodate the input background')
     args.out.mkdir(parents=True, exist_ok=False)
-    samples, train, test = observations(args.scene, 2, len(frames), args.holdout, exclude_repeats=True)
+    samples, train, test = observations(args.scene, 2, len(frames), args.holdout,
+                                       exclude_repeats=True, align_masks=args.static_budget is not None)
     cloud = model.cloud()
     print('train/held views', len(train), len(test), 'static', cloud.offset, flush=True)
     anchors = plane_anchors(model.geom[:cloud.offset, :3], samples)
@@ -140,9 +178,16 @@ def main():
     for epoch in range(args.epochs):
         for j, index in enumerate(rng.permutation(len(train))):
             progress = (epoch+j/len(train))/args.epochs
-            step(cloud, planes, train[index], .45*(1-.85*progress))
+            # A previously fitted V8 background needs smaller appearance steps.
+            rate = .4 if args.static_budget is not None else .45
+            step(cloud, planes, train[index], rate*(1-.85*progress),
+                 adaptive=args.static_budget is not None)
             if j % 200 == 0:
                 print('epoch', epoch+1, 'step', j, 'elapsed', round(time.perf_counter()-start, 2), flush=True)
+        if epoch == 0 and args.static_budget is not None:
+            planes, topology = adapt_static(model, cloud, planes, args.static_budget)
+            report.update(topology, static_budget=args.static_budget)
+            print(topology, flush=True)
     dest = args.out/'static.rvgs'
     report['updated'] = model.save(dest, cloud, static=True)
     del cloud, train, model

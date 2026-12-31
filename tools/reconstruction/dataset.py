@@ -6,6 +6,11 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+if __package__:
+    from .layers import exposure_pose, object_table, quaternion_poses
+else:
+    from layers import exposure_pose, object_table, quaternion_poses
+
 
 def transform(x, mat):
     return x @ mat[:3, :3].T + mat[:3, 3]
@@ -64,7 +69,8 @@ def static_scan(world, boxes):
     return world[keep], np.array(corners).reshape(-1, 8, 3)
 
 
-def observations(scene, scale, limit, stride, held_only=False, actors_only=False, *, exclude_repeats=False):
+def observations(scene, scale, limit, stride, held_only=False, actors_only=False, *, exclude_repeats=False,
+                 align_masks=False, height_offsets=None):
     if actors_only and not held_only:
         raise ValueError("Actor masks are for held-out evaluation only")
     frames = json.loads((scene/'cameras.json').read_text())['frames'][:limit]
@@ -72,6 +78,13 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
     poses = np.loadtxt(scene/'poses.csv', ndmin=2)
     if len(frames) < stride or len(boxes) < len(frames) or len(poses) < len(frames):
         raise ValueError('Insufficient frames, poses or moving masks')
+    if height_offsets is not None and (len(height_offsets) != len(frames) or actors_only
+                                       or not np.isfinite(height_offsets).all()):
+        raise ValueError('Height alignment requires one finite offset per frame and static observations')
+    if align_masks:
+        tracks = 2+max((b[0] for group in boxes for b in group), default=-1)
+        tables = quaternion_poses(np.stack([object_table(group, tracks) for group in boxes[:len(frames)]]))
+        times = [f['lidar_timestamp']*1000 for f in frames]
     excluded = set()
     if exclude_repeats:
         excluded = {(c['name'], c['timestamp']) for f in frames[stride-1::stride] for c in f['cameras']}
@@ -101,7 +114,17 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
             if image is None or image.shape[:2] != (height, width):
                 raise ValueError(cam['image'])
             mask = np.ones((height, width), np.uint8)
-            for q in transform(corners, k @ view[:3]):
+            masks = corners
+            if align_masks and len(corners):
+                exposure = exposure_pose(times, tables, index, cam['timestamp'])
+                aligned = []
+                for box in boxes[index]:
+                    t = exposure[box[0]+1]
+                    aligned.append([box[0], *t[:3], *box[4:7], 2*np.arctan2(t[6], t[3])])
+                # Discard either silhouette to avoid fitting moving edges into the world.
+                _, moved = static_scan(np.empty((0, 3)), aligned)
+                masks = np.concatenate((corners, moved))
+            for q in transform(masks, k @ view[:3]):
                 if q[:, 2].min() > .2:
                     uv = (q[:, :2]/q[:, 2:]).astype(np.int32)
                     cv2.fillConvexPoly(mask, cv2.convexHull(uv), 0)
@@ -115,8 +138,15 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
                 mask[y[front], x[front]] = 1
             good = (mask[y, x] > 0) & (z <= depth[y, x]+.04)
             depth[~np.isfinite(depth) | (mask == 0)] = 0
+            # A common vertical translation of the scan and lens preserves all
+            # projected pixels, dynamic masks and camera-space depth targets.
+            if height_offsets is not None:
+                view[:3, 3] -= height_offsets[index]*view[:3, 2]
             if not held:
-                samples.append(np.column_stack((xyz[ids[good]], image[y[good], x[good], ::-1]/255)).astype('f'))
+                points = xyz[ids[good]]
+                if height_offsets is not None:
+                    points[:, 2] += height_offsets[index]
+                samples.append(np.column_stack((points, image[y[good], x[good], ::-1]/255)).astype('f'))
             (test if held else train).append((k, view, image[:, :, ::-1].copy(), mask, depth))
     if not held_only and not train:
         raise ValueError('No training exposures remain outside the holdout')

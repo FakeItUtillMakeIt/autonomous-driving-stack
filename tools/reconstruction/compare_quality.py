@@ -11,27 +11,27 @@ import torch
 if __package__:
     from .dataset import camera_matrices, observations
     from .scene import evaluate_view, frame_model, gpu, render
+    from .layers import exposure_pose, quaternion_poses
     from .quality import unpack
     from .refine_actors import Recording
 else:
     from dataset import camera_matrices, observations
     from scene import evaluate_view, frame_model, gpu, render
+    from layers import exposure_pose, quaternion_poses
     from quality import unpack
     from refine_actors import Recording
 
 
 def load(path, timestamps, stride):
     if path.suffix == '.rvgs':
-        model = Recording(path)
+        model = Recording(path, allow_aligned=True)
         if model.times.tolist() != timestamps:
             raise ValueError('Capture timestamps differ')
-        # RVGS0001 has no holdout field. Check the fit report when present.
-        report = path.parent/'metrics.json'
-        if report.is_file() and json.loads(report.read_text()).get('holdout', stride) != stride:
-            raise ValueError('Different holdout partitions')
+        # RVGS files have no holdout field. Check the fit report when present.
+        model.check_holdout(stride)
         cloud = model.cloud()
         params = unpack(cloud.data)
-        params.update(ids=cloud.ids, replay=gpu(model.poses), label=f'RVGS / {path.stem}')
+        params.update(ids=cloud.ids, replay=gpu(model.poses), aligned=model.aligned, label=f'RVGS / {path.stem}')
         return params
     params = torch.load(path, map_location='cuda', weights_only=True)
     if params['timestamps_ns'] != timestamps:
@@ -52,13 +52,21 @@ def load(path, timestamps, stride):
 
 
 @torch.no_grad()
-def paired(models, views, actor_stride=None):
+def paired(models, views, actor_stride=None, *, static_stride=None):
     totals = []
-    current = [frame_model(model) for model in models]
+    static = [frame_model(model) for model in models]
+    current = list(static)
+    if not (actor_stride or static_stride) and any(model.get('aligned') for model in models):
+        raise ValueError('Aligned scenes require the held-out frame stride')
     for i, item in enumerate(views):
         if actor_stride and i % 6 == 0:
             frame = (1+i//6)*actor_stride-1
             current = [frame_model(model, frame) for model in models]
+        elif static_stride and i % 6 == 0:
+            frame = (1+i//6)*static_stride-1
+            for j, model in enumerate(models):
+                if model.get('aligned'):
+                    current[j] = dict(static[j], xyz=static[j]['xyz']+model['replay'][frame, 0, :3])
         results = [evaluate_view(model, item) for model in current]
         _, _, _, depth, mask = results[0]
         valid = (depth > 0) & (mask > 0)
@@ -68,25 +76,67 @@ def paired(models, views, actor_stride=None):
         dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, scale=1/8)
         dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, scale=1/8)
         edges = valid & torch.as_tensor(cv2.magnitude(dx, dy) >= 12, device=valid.device)
-        stats = [valid.sum(), common.sum(), edges.sum()]
+        shared_edges = common & edges
+        stats = [valid.sum(), common.sum(), edges.sum(), shared_edges.sum()]
         for err, z, a, _, _ in results:
             seen = valid & (a > .7)
             error = (z-depth).abs()
             mse = err.square().mean(2)
             stats.extend([seen.sum(), (mse*valid).sum(), (mse*edges).sum(),
-                          (error*seen).sum(), (error*common).sum()])
+                          (error*seen).sum(), (error*common).sum(), (error*shared_edges).sum(),
+                          ((error > 1.) & common).sum()])
         totals.append(torch.stack(stats))
     values = torch.stack(totals).double().sum(0).tolist()
-    n, hits, edge_count = values[:3]
+    n, hits, edge_count, edge_hits = values[:4]
     if not n or not hits:
         raise ValueError('No common measured support')
-    result = {'views': len(views), 'measured': int(n), 'common': int(hits), 'edges': int(edge_count)}
+    result = {'views': len(views), 'measured': int(n), 'common': int(hits), 'edges': int(edge_count),
+              'common_edges': int(edge_hits)}
     reference = 'reference' if 'ids' in models[0] else 'v7'
     for i, key in enumerate((reference, 'candidate')):
-        count, sse, edge_sse, dz, shared = values[3+5*i:8+5*i]
+        count, sse, edge_sse, dz, shared, edge_dz, outliers = values[4+7*i:11+7*i]
         result[key] = {'psnr_db': -10*math.log10(max(sse/n, 1e-12)), 'coverage': count/n,
                        'edge_psnr_db': -10*math.log10(max(edge_sse/edge_count, 1e-12)) if edge_count else None,
-                       'depth_mae_m': dz/count, 'common_depth_mae_m': shared/hits}
+                       'depth_mae_m': dz/count, 'common_depth_mae_m': shared/hits,
+                       'common_edge_depth_mae_m': edge_dz/edge_hits if edge_hits else None,
+                       'common_depth_over_1m_fraction': outliers/hits}
+    return result
+
+
+def luma_ssim(a, b):
+    """11x11 Gaussian SSIM on [0,1] luma, excluding the filter border."""
+    def blur(img):
+        return cv2.GaussianBlur(img, (11, 11), 1.5)[5:-5, 5:-5]
+    x, y = (cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) for image in (a, b))
+    mx, my = blur(x), blur(y)
+    c1, c2 = .01**2, .03**2
+    lum = (2*mx*my+c1)/(mx*mx+my*my+c1)
+    structure = (2*(blur(x*y)-mx*my)+c2)/(blur(x*x)+blur(y*y)-mx*mx-my*my+c2)
+    return float((lum*structure).mean())
+
+
+@torch.no_grad()
+def full_image(models, views, frames, stride):
+    """Score complete RGB images, including unobserved sky and actor silhouettes."""
+    times = [f['lidar_timestamp']*1000 for f in frames]
+    result = dict(views=len(views))
+    for key, model in zip(('reference', 'candidate'), models):
+        poses = quaternion_poses(model['replay'].cpu().numpy()) if 'replay' in model else None
+        stats = []
+        for i, (k, view, image, _, _) in enumerate(views):
+            current = model
+            if poses is not None:
+                index = (1+i//6)*stride-1
+                camera = frames[index]['cameras'][i % 6]
+                table = exposure_pose(times, poses, index, camera['timestamp'])
+                current = frame_model(dict(model, replay=gpu(table)[None]), 0)
+            rgb, _, alpha = render(current, k, view, image.shape[1], image.shape[0])
+            actual = rgb.clamp(0, 1).cpu().numpy()
+            target = image.astype(np.float32)/255
+            stats.append((np.square(actual-target).mean(), luma_ssim(actual, target),
+                          float((alpha > .7).float().mean())))
+        mse, ssim, coverage = np.mean(stats, axis=0)
+        result[key] = dict(psnr_db=-10*math.log10(max(mse, 1.e-12)), luma_ssim=ssim, coverage=coverage)
     return result
 
 
@@ -127,6 +177,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--scales', type=int, nargs='+', choices=(1, 2, 4), default=[4, 2, 1])
     parser.add_argument('--detail-frame', type=int, help='Also save 1:1 held-out crops next to the report')
+    parser.add_argument('--full-image', action='store_true', help='Score all pixels at each exposure time')
     parser.add_argument('--actors', action='store_true', help='Also score moving LiDAR returns at each scale')
     parser.add_argument('--holdout', type=int, default=10,
                         help='Match the original split. RVGS files alone lack training split metadata.')
@@ -148,8 +199,11 @@ def main():
     for scale in args.scales:
         _, _, test = observations(args.scene, scale, None, args.holdout, held_only=True)
         key = f'{1600//scale}x{900//scale}'
-        report[key] = paired(models, test)
+        report[key] = paired(models, test, static_stride=args.holdout)
         print(key, report[key], flush=True)
+        if args.full_image:
+            report['full_'+key] = full_image(models, test, frames, args.holdout)
+            print('full_'+key, report['full_'+key], flush=True)
         del test
         if args.actors:
             _, _, test = observations(args.scene, scale, None, args.holdout, held_only=True, actors_only=True)

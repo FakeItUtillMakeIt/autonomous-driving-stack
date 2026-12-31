@@ -7,6 +7,7 @@ namespace lidar_core::nodes::view {
 // Per output stream. History is captured before overlays, sharpening and ego.
 struct TemporalResolve {
     VehicleMotion wheels;
+    std::shared_ptr<VehicleDevice> vehicle;
     MeshView old{};
     cv::Mat3b rgb;
     cv::Mat1f z;

@@ -42,7 +42,17 @@ def synchronize(streams):
     return frames
 
 
-def moving_boxes(table, samples, frames, origin):
+def actor_layer(category):
+    if category in ('vehicle.bicycle', 'vehicle.motorcycle'):
+        return 'rider'
+    if category.startswith('human.pedestrian.'):
+        return 'pedestrian'
+    if category.startswith('vehicle.'):
+        return 'vehicle'
+    return 'other'
+
+
+def moving_boxes(table, samples, frames, origin, *, actors=None):
     """Offline labels only. Interpolate moving boxes in the first scan's world."""
     instances = {i['token']: i['category_token'] for i in table('instance')}
     classes = {c['token']: c['name'] for c in table('category')}
@@ -59,14 +69,18 @@ def moving_boxes(table, samples, frames, origin):
         tracks[token].append([samples[key], *pose[:3, 3], l, w, h, np.arctan2(pose[1, 0], pose[0, 0])])
     times = np.array([f[nu.LIDAR_SENSOR]['timestamp'] for f in frames])
     result = [[] for _ in frames]
-    for tid, track in enumerate(tracks.values()):
+    for tid, (token, track) in enumerate(tracks.items()):
         rows = np.array(sorted(track))
         if np.linalg.norm(np.ptp(rows[:, 1:3], axis=0)) < .5:
             continue
         rows[:, -1] = np.unwrap(rows[:, -1])
         t = rows[:, 0]
         values = np.stack([np.interp(times, t, v) for v in rows[:, 1:].T], axis=1)
-        for i in np.where((times >= t[0]-50000) & (times <= t[-1]+50000))[0]:
+        active = np.flatnonzero((times >= t[0]-50000) & (times <= t[-1]+50000))
+        if actors is not None and len(active):
+            category = classes[instances[token]]
+            actors.append(dict(id=tid+1, token=token, category=category, layer=actor_layer(category)))
+        for i in active:
             result[i].append([tid, *values[i].tolist()])
     return result
 
@@ -76,6 +90,8 @@ def main():
     parser.add_argument('--root', type=Path, default=Path.home()/'dataset/nuscenes')
     parser.add_argument('--scene', default='scene-0103')
     parser.add_argument('--out', type=Path, default=Path('data/replay/continuous'))
+    parser.add_argument('--layers-only', action='store_true',
+                        help='Verify an existing replay and add only its offline instance metadata')
     args = parser.parse_args()
     root = args.root.resolve()
     meta = nu.find_meta_dir(root)
@@ -102,10 +118,21 @@ def main():
     pose = next(p for p in poses if p['token'] == first['ego_pose_token'])
     world = nu.make_transform(pose['rotation'], pose['translation'])
     world[:3, 3] += world[:3, :3] @ cs[first['calibrated_sensor_token']]['translation']
-    labels = moving_boxes(table, clock, frames, nu.invert_rigid(world))
-    nu.process_scene(root, args.out, scene, samples, {}, calib, poses, synchronized=frames)
+    actors = []
+    labels = moving_boxes(table, clock, frames, nu.invert_rigid(world), actors=actors)
     dest = args.out/args.scene
-    (dest/'offline_boxes.json').write_text(json.dumps(labels, allow_nan=False))
+    timestamps = [f[nu.LIDAR_SENSOR]['timestamp'] for f in frames]
+    if args.layers_only:
+        capture = json.loads((dest/'cameras.json').read_text())
+        if (capture['scene'] != args.scene or
+                timestamps != [f['lidar_timestamp'] for f in capture['frames']] or
+                labels != json.loads((dest/'offline_boxes.json').read_text())):
+            raise ValueError('Existing replay does not match raw annotations and timestamps')
+    else:
+        nu.process_scene(root, args.out, scene, samples, {}, calib, poses, synchronized=frames)
+        (dest/'offline_boxes.json').write_text(json.dumps(labels, allow_nan=False))
+    layers = dict(version=1, scene=args.scene, lidar_us=timestamps, actors=actors)
+    (dest/'offline_layers.json').write_text(json.dumps(layers, indent=2)+'\n')
     dt = np.diff([f[nu.LIDAR_SENSOR]['timestamp'] for f in frames])/1000
     print(f'{1000/dt.mean():.3f} Hz, max gap {dt.max():.2f} ms, gaps >150 ms: {(dt > 150).sum()}')
 

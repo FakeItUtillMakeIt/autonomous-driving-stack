@@ -229,6 +229,16 @@ struct DisplayDevice {
 };
 std::shared_ptr<DisplayDevice> makeDisplayDevice();
 
+struct LitVertex { float x,y,z,b,g,r; };
+struct VehicleFace { LitVertex a,b,c; };
+struct VehicleDevice {
+    static constexpr int scale=3, samples=scale*scale;
+    virtual ~VehicleDevice()=default;
+    virtual bool render(const VehicleFace* faces,size_t count,int width,int height,
+                        unsigned char* bgr,float* depth,unsigned char* coverage)=0;
+};
+std::shared_ptr<VehicleDevice> makeVehicleDevice();
+
 struct TemporalWarp {
     float t[3],first[3],dx[3],dy[3],focal;
 };

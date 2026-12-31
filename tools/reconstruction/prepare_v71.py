@@ -10,6 +10,7 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.nuscenes.prepare_continuous import moving_boxes, nu
+from tools.reconstruction.layers import object_table
 from tools.reconstruction.dataset import local_points, project, transform
 
 
@@ -23,15 +24,6 @@ def training_rows(rows, frames, stride):
         raise ValueError('Held-out sensors do not match the raw capture')
     train = [row for row, key in zip(rows, keys) if key not in excluded]
     return train
-
-
-def object_table(boxes, count):
-    # Absent objects are excluded during projection and rendering.
-    table = np.zeros((count, 5), np.float32)
-    table[0, 3] = 1
-    for tid, x, y, z, _, _, _, yaw in boxes:
-        table[tid+1] = [x, y, z, np.cos(yaw), np.sin(yaw)]
-    return table
 
 
 def world_points(xyz, ids, table):

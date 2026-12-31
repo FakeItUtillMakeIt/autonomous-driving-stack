@@ -13,29 +13,39 @@ from torch.nn.functional import normalize
 
 if __package__:
     from .dataset import camera_matrices, local_points, project, transform
+    from .layers import exposure_pose, load_layers, move_returns, object_table, quaternion_poses, validate_layers
     from .quality import Cloud, visible
-    from .scene import gpu, place
+    from .scene import compose, gpu, place
 else:
     from dataset import camera_matrices, local_points, project, transform
+    from layers import exposure_pose, load_layers, move_returns, object_table, quaternion_poses, validate_layers
     from quality import Cloud, visible
-    from scene import gpu, place
+    from scene import compose, gpu, place
 
 
 class Recording:
-    def __init__(self, path):
+    def __init__(self, path, *, allow_aligned=False):
         self.path = path
         with path.open('rb') as f:
             header = f.read(24)
             if len(header) != 24:
                 raise ValueError('Short RVGS header')
             magic, n, frames, tracks, coeffs = struct.unpack('<8s4I', header)
-            size = 24 + frames*(8+20*tracks) + n*(44+12*coeffs)
-            if (magic != b'RVGS0001' or not min(n, frames, tracks) or coeffs not in (4, 9, 16)
+            self.aligned = magic == b'RVGS0003'
+            if self.aligned and not allow_aligned:
+                raise ValueError('This operation requires an unaligned recording, use the original RVGS v2')
+            layered = self.aligned or magic == b'RVGS0002'
+            width = 7 if layered else 5
+            size = 24 + frames*(8+4*width*tracks) + n*(44+12*coeffs) + tracks*layered
+            if (not (layered or magic == b'RVGS0001') or not min(n, frames, tracks) or coeffs not in (4, 9, 16)
                     or path.stat().st_size != size):
                 raise ValueError('Invalid RVGS header or file size')
             self.times = np.fromfile(f, '<u8', frames)
             self.ids = np.fromfile(f, '<u4', n)
-            self.poses = np.fromfile(f, '<f4', frames*tracks*5).reshape(frames, tracks, 5)
+            self.layers = np.fromfile(f, 'u1', tracks) if layered else None
+            self.poses = np.fromfile(f, '<f4', frames*tracks*width).reshape(frames, tracks, width)
+            if layered:
+                validate_layers(self.layers, self.poses, aligned=self.aligned)
             self.header = header
             self.geom = np.fromfile(f, '<f4', n*10).reshape(n, 10)
             self.sh = np.fromfile(f, '<f4').reshape(n, coeffs, 3)
@@ -43,6 +53,11 @@ class Recording:
         if (self.ids.max() >= tracks or np.any(self.ids[1:] < self.ids[:-1])
                 or np.any(self.times[1:] <= self.times[:-1])):
             raise ValueError('Expected ordered V7.1 instance blocks and monotonic timestamps')
+
+    def check_holdout(self, stride):
+        report = self.path.parent/'metrics.json'
+        if report.is_file() and json.loads(report.read_text()).get('holdout', stride) != stride:
+            raise ValueError('Different holdout partitions')
 
     def cloud(self):
         # Undo the exporter covariance packing. Eigenvectors are columns of a rotation.
@@ -76,6 +91,11 @@ class Recording:
         idx = torch.cat(selected)
         if not len(idx):
             return 0
+        self.split_rows(cloud, idx, torch.arange(len(self.ids), device=idx.device))
+        return len(idx)
+
+    @torch.no_grad()
+    def split_rows(self, cloud, idx, keep):
         # The third eigenvector is the longest axis in the unpacked covariance.
         w, x, y, z = normalize(cloud.data[idx, 3:7]).unbind(1)
         axis = torch.stack((2*(x*z+w*y), 2*(y*z-w*x), 1-2*(x*x+y*y)), 1)
@@ -84,17 +104,20 @@ class Recording:
         alpha = 1-(1-cloud.data[idx, 10].sigmoid()).pow(.64)
         cloud.data[idx, 10] = torch.logit(alpha, eps=1.e-5)
         base = len(self.ids)
-        order = torch.cat((cloud.ids, cloud.ids[idx])).argsort(stable=True)
-        rows = torch.cat((torch.arange(base, device=idx.device), idx))[order]
+        source = torch.cat((keep, idx))
+        order = cloud.ids[source].argsort(stable=True)
+        rows = source[order]
         split = torch.zeros(base+len(idx), 3, device=idx.device)
         split[idx], split[base:] = -offset, offset
         for key in ('data', 'prior', 'ids', 'count', 'importance', 'first', 'second'):
             setattr(cloud, key, getattr(cloud, key)[rows])
-        cloud.data[:, :3] += split[order]
-        cloud.prior[:, :3] += split[order]
+        shifts = torch.cat((split[keep], split[base:]))[order]
+        cloud.data[:, :3] += shifts
+        cloud.prior[:, :3] += shifts
+        cloud.offset = int((cloud.ids == 0).sum())
         rows = rows.cpu().numpy()
         self.geom, self.sh, self.ids = self.geom[rows], self.sh[rows], self.ids[rows]
-        return len(idx)
+        return rows, shifts
 
     def save(self, path, cloud, *, static=False):
         # Preserve every byte outside the updated primitive rows, including the pose table.
@@ -112,18 +135,25 @@ class Recording:
         self.geom[rows, 3:9] = cov[:, [0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2]]
         self.geom[rows, 9] = torch.sigmoid(torch.from_numpy(data[:, 10])).numpy()
         self.sh[rows] = data[:, 11:].reshape(len(rows), -1, 3)
+        layered = self.poses.shape[2] == 7
+        if layered:
+            validate_layers(self.layers, self.poses, aligned=self.aligned)
         with path.open('xb') as out:
-            out.write(self.header[:8]+struct.pack('<I', len(self.ids))+self.header[12:])
+            magic = b'RVGS0003' if self.aligned else b'RVGS0002' if layered else b'RVGS0001'
+            out.write(magic+struct.pack('<I', len(self.ids))+self.header[12:])
             self.times.tofile(out)
             self.ids.tofile(out)
+            if layered:
+                self.layers.tofile(out)
             self.poses.tofile(out)
             self.geom.tofile(out)
             self.sh.tofile(out)
         return len(rows)
 
 
-def observations(scene, model, stride):
-    frames = json.loads((scene/'cameras.json').read_text())['frames']
+def observations(scene, model, stride, *, layered=False, with_context=False):
+    capture = json.loads((scene/'cameras.json').read_text())
+    frames = capture['frames']
     boxes = json.loads((scene/'offline_boxes.json').read_text())
     poses = np.loadtxt(scene/'poses.csv', ndmin=2)
     if (len(boxes) != len(frames) or len(poses) != len(frames) or
@@ -131,25 +161,41 @@ def observations(scene, model, stride):
         raise ValueError('RVGS timestamps and capture must match')
     excluded = {(c['name'], c['timestamp']) for f in frames[stride-1::stride] for c in f['cameras']}
     active = set(np.unique(model.ids)) - {0}
+    if layered:
+        tracks = model.poses.shape[1]
+        layers = load_layers(scene, capture, boxes, tracks)
+        if model.layers is not None and not np.array_equal(model.layers, layers):
+            raise ValueError('RVGS categories differ from replay')
+        model.layers = layers
+        reference = quaternion_poses(np.stack([object_table(group, tracks) for group in boxes]))
+        trajectory = quaternion_poses(model.poses)
+        if not np.array_equal(reference[:, :, 3:].any(2), trajectory[:, :, 3:].any(2)):
+            raise ValueError('RVGS instance visibility differs from replay')
+        active &= set(np.flatnonzero(model.layers == 1))
     train, test = [], []
     for i, frame in enumerate(frames):
         if frame['frame_id'] != i or poses[i, 0] != i:
             raise ValueError('Mismatched pose or frame')
-        # The replay labels store dimensions, not a category. Exclude pedestrian-sized boxes.
-        cars = {b[0]+1 for b in boxes[i] if b[4] >= 2.4 and b[5] >= 1.15} & active
+        # Retain the legacy size heuristic only for recordings without metadata.
+        cars = {b[0]+1 for b in boxes[i] if layered or (b[4] >= 2.4 and b[5] >= 1.15)} & active
         if not cars:
             continue
         pose = np.eye(4)
         pose[:3] = poses[i, 1:].reshape(3, 4)
         points = np.fromfile(scene/f'pointcloud/{i:06d}.bin', '<f4').reshape(-1, 4)[:, :3]
         world = transform(points, pose)
-        _, labels = local_points(world, boxes[i])
+        local, labels = local_points(world, boxes[i])
         held = i % stride == stride-1
         for cam in frame['cameras']:
             if not held and (cam['name'], cam['timestamp']) in excluded:
                 continue
             k, view = camera_matrices(cam, pose, .5)
-            idx, x, y, z = project(world, k, view, 800, 450)
+            points, table = world, model.poses[i]
+            if layered:
+                measured = exposure_pose(model.times, reference, i, cam['timestamp'])
+                points = move_returns(local, labels, measured)
+                table = exposure_pose(model.times, trajectory, i, cam['timestamp'])
+            idx, x, y, z = project(points, k, view, 800, 450)
             depth = np.full((450, 800), np.inf, np.float32)
             np.minimum.at(depth, (y, x), z)
             front = z <= depth[y, x]+1.e-5
@@ -157,15 +203,51 @@ def observations(scene, model, stride):
                 mask = front & (labels[idx] == actor)
                 if mask.sum() < 6:
                     continue
-                item = (i, actor, scene/cam['image'], k, view, x[mask], y[mask], z[mask])
+                item = (i, actor, scene/cam['image'], k, view, x[mask], y[mask], z[mask], table, cam['timestamp'])
+                if with_context:
+                    other = front & (labels[idx] != actor)
+                    item = (item, (x[other], y[other], z[other]))
                 (test if held else train).append(item)
     if not train or not test:
         raise ValueError('Need visible vehicle returns in both training and holdout sets')
     return train, test
 
 
-def sample(model, cloud, item, training):
-    i, actor, path, k, view, x, y, z = item
+class Trajectory:
+    """Shared 400 ms control points, with bounded world translation and local rotation."""
+    def __init__(self, times, tracks, device='cuda'):
+        self.times = times
+        self.start = int(times[0])
+        self.spacing = 400_000_000
+        knots = (int(times[-1])-self.start)//self.spacing+2
+        self.raw = torch.zeros(tracks, knots, 6, device=device, requires_grad=True)
+        self.optimizer = torch.optim.Adam([self.raw], lr=.004)
+
+    def at(self, pose, actor, timestamp):
+        t = min(max((int(timestamp)-self.start)/self.spacing, 0), self.raw.shape[1]-1)
+        i = min(int(t), self.raw.shape[1]-2)
+        a, b = self.raw[actor, i:i+2].tanh().unbind()
+        delta = a.lerp(b, t-i)
+        center = pose[:3]+.055*delta[:3]
+        dq = normalize(torch.cat((delta.new_ones(1), .012*delta[3:]))[None])
+        quat = compose(pose[None, 3:], dq)[0]
+        penalty = .002*delta.square().mean()+.004*(a-b).square().mean()
+        return torch.cat((center, quat)), penalty
+
+    @torch.no_grad()
+    def bake(self, poses, layers):
+        source = quaternion_poses(poses)
+        out = torch.as_tensor(source, device=self.raw.device).clone()
+        active = np.argwhere((layers == 1) & source[:, :, 3:].any(2))
+        for i, actor in active:
+            out[i, actor], _ = self.at(out[i, actor], actor, self.times[i])
+        result = out.cpu().numpy()
+        drift = np.linalg.norm(result[:, :, :3]-source[:, :, :3], axis=2)
+        return result, dict(corrected=int((drift > 0).sum()), max_translation_m=float(drift.max()))
+
+
+def sample(model, cloud, item, training, trajectory=None):
+    i, actor, path, k, view, x, y, z, table, timestamp = item
     image = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_2)
     if image is None or image.shape[:2] != (450, 800):
         raise ValueError(str(path))
@@ -175,7 +257,10 @@ def sample(model, cloud, item, training):
     w, h = int(x1-x0), int(y1-y0)
     k = k.copy()
     k[:2, 2] -= (x0, y0)
-    k, view, objects = gpu(k), gpu(view), gpu(model.poses[i])
+    k, view, objects = gpu(k), gpu(view), gpu(table)
+    if trajectory is not None:
+        pose, penalty = trajectory.at(objects[actor].clone(), actor, timestamp*1000)
+        objects[actor] = pose
     index = visible(cloud.data, cloud.ids, objects, view, k, cloud.offset, w, h)
     ids = cloud.ids[index]
     chosen = torch.where(ids == actor)[0]
@@ -198,7 +283,14 @@ def sample(model, cloud, item, training):
     photo = (err.abs().mean(2)*weights).sum()/weights.sum().clamp_min(1)
     delta = data[chosen, :3]-cloud.prior[index[chosen], :3]
     loss = photo+.12*(dz/(gpu(z)+.1)).clamp_max(.5).mean()+.6*delta.square().mean()
-    grad, = torch.autograd.grad(loss, data)
+    if trajectory is None:
+        grad, = torch.autograd.grad(loss, data)
+    else:
+        loss = loss+1.5*err[v, u].square().mean()
+        grad, pose_grad = torch.autograd.grad(loss+penalty, (data, trajectory.raw))
+        trajectory.optimizer.zero_grad(set_to_none=True)
+        trajectory.raw.grad = pose_grad
+        trajectory.optimizer.step()
     return index[chosen], grad[chosen]
 
 
@@ -224,6 +316,8 @@ def main():
     parser.add_argument('--densify', action='store_true', help='V7.7 split high-gradient vehicle splats after epoch one')
     parser.add_argument('--epochs', type=int, default=3)
     parser.add_argument('--holdout', type=int, default=10)
+    parser.add_argument('--layered', action='store_true',
+                        help='Fit vehicle SE(3) trajectories using offline_layers.json and export RVGS0002')
     args = parser.parse_args()
     if args.epochs < 1 or args.holdout < 2:
         parser.error('Expected positive epochs and a holdout stride of at least two')
@@ -231,23 +325,37 @@ def main():
         parser.error('Densification requires a second fitting epoch')
     cv2.setNumThreads(1)
     model = Recording(args.model)
-    train, test = observations(args.scene, model, args.holdout)
+    model.check_holdout(args.holdout)
+    if model.layers is not None and not args.layered:
+        parser.error('Use --layered to refit an RVGS0002 recording')
+    train, test = observations(args.scene, model, args.holdout, layered=args.layered)
+    trajectory = Trajectory(model.times, model.poses.shape[1]) if args.layered else None
     cloud = model.cloud()
     rng = np.random.default_rng(42)
     args.out.mkdir(parents=True, exist_ok=False)
-    report = dict(train_views=len(train), held_views=len(test), instances=len({v[1] for v in train}),
+    report = dict(holdout=args.holdout, layered=args.layered, train_views=len(train),
+                  held_views=len(test), instances=len({v[1] for v in train}),
                   before=metrics(model, cloud, test))
     print(report, flush=True)
     for epoch in range(args.epochs):
         for j in rng.permutation(len(train)):
-            result = sample(model, cloud, train[j], True)
+            result = sample(model, cloud, train[j], True, trajectory)
             if result is not None:
-                cloud.update(*result, lr=.55/(epoch+1)**.5)
+                cloud.update(*result, lr=(.38 if args.layered else .55)/(epoch+1)**.5)
         if args.densify and epoch == 0:
             report['added'] = model.densify(cloud)
         print('epoch', epoch+1, flush=True)
-    report['after'] = metrics(model, cloud, test)
-    report['updated'] = model.save(args.out/'vehicles.rvgs', cloud)
+    if trajectory is not None:
+        model.poses, report['trajectory'] = trajectory.bake(model.poses, model.layers)
+    dest = args.out/'vehicles.rvgs'
+    report['updated'] = model.save(dest, cloud)
+    del cloud, model, train
+    saved = Recording(dest)
+    if args.layered:
+        # Rebuild exposure poses from the serialized trajectory. LiDAR support stays fixed.
+        test = [(*item[:8], exposure_pose(saved.times, saved.poses, item[0], item[-1]), item[-1])
+                for item in test]
+    report['after'] = metrics(saved, saved.cloud(), test)
     (args.out/'metrics.json').write_text(json.dumps(report, indent=2)+'\n')
     print(report)
 

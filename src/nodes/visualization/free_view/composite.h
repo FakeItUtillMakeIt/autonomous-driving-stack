@@ -14,9 +14,12 @@ class NavigationOverlay;
 struct VehicleLayer {
     cv::Mat3b color;
     cv::Mat1f z;
+    cv::Mat1b coverage;
+    cv::Point origin;
 };
 VehicleLayer prepareVehicle(const Render3DConfig& view,const core::TemporalOccupancyPacket& pose,
-                            float height,const VehicleAsset& asset,VehicleMotion motion,float ambient=1);
+                            float height,const VehicleAsset& asset,VehicleMotion motion,float ambient=1,
+                            const CameraSurfaces* lighting=nullptr,VehicleDevice* device=nullptr);
 
 float textureScore(const core::TextureKeyframe& frame, const cv::Vec3f& eye);
 

@@ -1,6 +1,7 @@
 #include "composite.h"
 #include "disocclusion.h"
 #include "scene_light.h"
+#include "vehicle_light.h"
 #include "navigation_overlay.h"
 #include "raster.h"
 #include "3rd_party/log_mgr/log_mgr.h"
@@ -24,6 +25,9 @@ struct Vertex {
     V color;
     V uvz{};
 };
+LitVertex lit(const Vertex& v) {
+    return {v.x,v.y,v.z,v.color[0],v.color[1],v.color[2]};
+}
 
 struct Lens {
     V eye, forward, right, up;
@@ -654,7 +658,8 @@ int fillGaps(cv::Mat& image, const cv::Mat1f& depth,const Lens& lens,const Camer
 // the scene depth test so nearby poles and vehicles can occlude the body.
 void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
                  const Lens& lens,Canvas canvas,const VehicleAsset* asset,VehicleMotion motion,
-                 bool shadow=true,const VehicleLayer* body=nullptr,float ambient=1) {
+                 bool shadow=true,const VehicleLayer* body=nullptr,float ambient=1,
+                 const VehicleLight* probe=nullptr,std::vector<VehicleFace>* batch=nullptr) {
     const V base(pose.ego_x,pose.ego_y,pose.ego_z-height);
     const V f(std::cos(pose.ego_yaw),std::sin(pose.ego_yaw),0), l(-f[1],f[0],0);
     auto vertex=[&](V p,V color) {
@@ -699,6 +704,25 @@ void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
         }
     }
     if (body) {
+        if (!body->coverage.empty()) {
+            for (int y=0;y<body->z.rows;++y) {
+                const auto* src=body->color.ptr<cv::Vec3b>(y);
+                const auto* z=body->z.ptr<float>(y);
+                const auto* coverage=body->coverage.ptr<uchar>(y);
+                auto* dst=canvas.image.ptr<cv::Vec3b>(y+body->origin.y)+body->origin.x;
+                auto* depth=canvas.depth.ptr<float>(y+body->origin.y)+body->origin.x;
+                for (int x=0;x<body->z.cols;++x) {
+                    if (!coverage[x] || z[x]>=depth[x]) continue;
+                    const int n=coverage[x];
+                    constexpr int samples=VehicleDevice::samples;
+                    if(n==samples) dst[x]=src[x];
+                    else for (int c=0;c<3;++c)
+                        dst[x][c]=(n*src[x][c]+(samples-n)*dst[x][c]+samples/2)/samples;
+                    if (2*n>=samples) depth[x]=z[x];
+                }
+            }
+            return;
+        }
         const cv::Mat1b visible=body->z<canvas.depth;
         body->color.copyTo(canvas.image,visible);
         body->z.copyTo(canvas.depth,visible);
@@ -734,13 +758,24 @@ void drawVehicle(const core::TemporalOccupancyPacket& pose,float height,
                 const V spec=V::all(.04f)+part.base*(part.metallic*.55f);
                 V light=part.base*(.34f+.21f*n[2]+.62f*std::max(0.f,sun.dot(n)))+
                     (env+V::all(sunspot*1.7f)).mul(spec*(1-fresnel)+V::all(fresnel))*(1-r*.9f);
+                if (probe && r<.55f) {
+                    const V incident=probe->sample(refl,env*(.48f+.36f*sky));
+                    const V coat=V::all(.065f)+part.base*(part.metallic*.48f);
+                    const V gloss=coat*(1-fresnel)+V::all(fresnel);
+                    const float diffuse=.34f+.19f*n[2]+.46f*std::max(0.f,sun.dot(n));
+                    light=part.base*diffuse+
+                        (incident+V::all(sunspot*.65f)).mul(gloss)*(1-r*.95f);
+                }
                 // Exposure affects reflected light but never dims emitters.
                 light*=ambient*std::clamp(.49f+.74f*p[2],.46f,1.f);
                 light+=part.emit*1.1f;
                 for (float& c:light.val) c=255*std::sqrt(std::clamp(c,0.f,1.f));
                 screen[i]=lens.project(world,light);
             }
-            for (auto t:part.triangles) canvas.triangle(screen[t[0]],screen[t[1]],screen[t[2]]);
+            for (auto t:part.triangles) {
+                if (batch) batch->push_back({lit(screen[t[0]]),lit(screen[t[1]]),lit(screen[t[2]])});
+                else canvas.triangle(screen[t[0]],screen[t[1]],screen[t[2]]);
+            }
         }
         return;
     }
@@ -1028,8 +1063,48 @@ void paintNavigationOverlay(const NavigationOverlay& navigation,
 // Snapshot ownership stays with Scene::render. GPU work finishes before the
 // borrowed input arrays, selection and track masks go out of scope.
 VehicleLayer prepareVehicle(const Render3DConfig& view,const core::TemporalOccupancyPacket& pose,
-                            float height,const VehicleAsset& asset,VehicleMotion motion,float ambient) {
+                            float height,const VehicleAsset& asset,VehicleMotion motion,float ambient,
+                            const CameraSurfaces* lighting,VehicleDevice* device) {
     VehicleLayer layer;
+    Lens lens(view);
+    if (lighting && device) {
+        // Supersample just the projected model. Keep the scene at its native
+        // resolution and cap GPU workspace when the camera moves inside the car.
+        const V base(pose.ego_x,pose.ego_y,pose.ego_z-height);
+        const V f(std::cos(pose.ego_yaw),std::sin(pose.ego_yaw),0),l(-f[1],f[0],0);
+        float left=view.width,right=0,top=view.height,bottom=0;
+        bool clipped=false;
+        for (const auto& part:asset.parts) for (const V& v:part.vertices) {
+            auto p=lens.project(base+f*v[0]+l*v[1]+V(0,0,v[2]),{});
+            if(!p.z) {clipped=true; continue;}
+            const float pad=part.hub[0] ? .3f*lens.focal/p.z+2 : 2;
+            left=std::min(left,p.x-pad); right=std::max(right,p.x+pad);
+            top=std::min(top,p.y-pad); bottom=std::max(bottom,p.y+pad);
+        }
+        const cv::Rect roi(cv::Point(cvFloor(std::max(0.f,left)),cvFloor(std::max(0.f,top))),
+                           cv::Point(cvCeil(std::min(float(view.width),right)),
+                                     cvCeil(std::min(float(view.height),bottom))));
+        if (!clipped && left<right && top<bottom && roi.area()>0 && roi.area()<=500000) {
+            const VehicleLight probe(lighting);
+            constexpr int scale=VehicleDevice::scale;
+            lens.cx=scale*(lens.cx-roi.x+.5f)-.5f;
+            lens.cy=scale*(lens.cy-roi.y+.5f)-.5f;
+            lens.focal*=scale;
+            std::vector<VehicleFace> faces;
+            size_t count=0;
+            for (const auto& part:asset.parts) count+=part.triangles.size();
+            faces.reserve(count);
+            layer.origin=roi.tl();
+            layer.color.create(roi.size());
+            layer.z.create(roi.size());
+            layer.coverage.create(roi.size());
+            drawVehicle(pose,height,lens,{layer.color,layer.z},&asset,motion,false,nullptr,ambient,&probe,&faces);
+            if (!device->render(faces.data(),faces.size(),roi.width,roi.height,layer.color.data,
+                                layer.z.ptr<float>(),layer.coverage.data))
+                throw std::runtime_error("Failed to rasterize the ego vehicle");
+            return layer;
+        }
+    }
     layer.color.create(view.height,view.width);
     layer.z=cv::Mat1f(view.height,view.width,1.e30f);
     drawVehicle(pose,height,Lens(view),{layer.color,layer.z},&asset,motion,false,nullptr,ambient);

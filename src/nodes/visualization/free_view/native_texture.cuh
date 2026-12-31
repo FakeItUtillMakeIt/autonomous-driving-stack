@@ -3,7 +3,7 @@
 // Included by the native renderer inside its private CUDA namespace.
 struct Views {
     int count,width,height,quality;
-    float ground;
+    float ground,staticDelta;
     NativeCamera cameras[6];
     int history;
     NativeCamera past[3];
@@ -139,7 +139,7 @@ __device__ float3 historyColor(const Views& views,float3 point,float3 ray,float3
 
 __global__ void texturePass(MeshView m,Views views,const float* depth,const unsigned char* transmission,
                             const unsigned* owners,const Pose* poses,const Pose* adjacent,float fraction,
-                            uchar3* pixels) {
+                            uchar3* pixels,uchar3* fallbackBuffer) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=m.width*m.height) return;
     const float x=(i%m.width+.5f-m.width*.5f)/m.focal;
@@ -155,6 +155,7 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
     // original colour. SurfaceVertex kinds 1,3,8,9 are ground, edge, traffic, sky.
     if (id!=~0u && (id==0 || views.quality>=75) && t<.12f && z>1 && z<46) {
         float3 point=plus(eye,ray,z);
+        if(!id) point.z-=views.staticDelta;
         if (id && adjacent) point=observationPoint(point,poses[id],blendPose(poses[id],adjacent[id],fraction));
         float3 sum{};
         float total=0,best=0;
@@ -171,7 +172,8 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
                 cell=c.grid[int(v*.25f)*w+int(u*.25f)];
                 if (cell.pad!=7) continue;
             }
-            if (cell.pad==1 || cell.pad==3 || cell.pad==9 || (id && cell.pad!=8)) continue;
+            if (cell.pad==1 || cell.pad==3 || cell.pad==9 || (id && cell.pad!=8) ||
+                (fallbackBuffer && !id && cell.pad==8)) continue;
             const float agreement=1-fabsf(d-cell.camera_z)/(.12f+.035f*d);
             if (!(agreement>0)) continue;
             const float cosAngle=(ray.x*q.x+ray.y*q.y+ray.z*q.z)*
@@ -193,7 +195,9 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
     }
     if(views.history && !id && t<.08f && z>2 && z<48) {
         const float d=facadeDepth(m,i,depth,owners);
-        color=historyColor(views,plus(eye,ray,d),ray,color);
+        auto point=plus(eye,ray,d);
+        point.z-=views.staticDelta;
+        color=historyColor(views,point,ray,color);
     }
     // Sky is translation invariant. For distant scenery, intersect a ground
     // plane or use a finite shell. Feather only compatible camera observations.
@@ -224,7 +228,7 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
                 fallback=sample;
                 // The rig can see a close vehicle where the chase view sees
                 // distant road. Prefer a clear ray just above the silhouette.
-                if (cell.pad==8 || (cell.camera_z>0 && cell.camera_z<12)) {
+                if ((!fallbackBuffer || !views.env) && (cell.pad==8 || (cell.camera_z>0 && cell.camera_z<12))) {
                     for(int step=1;step<=12;++step) {
                         const float y0=v-step*(h*.04f);
                         if(y0<0) break;
@@ -243,7 +247,29 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
             fw+=weight;
         }
         auto bg=sw>0 ? times3(sky,1/sw) : fw>0 ? times3(far,1/fw) : fallback;
-        if(views.env) {
+        if(views.env && fallbackBuffer) {
+            // Unobserved rays in the static atlas fall back to the learned
+            // environment. Filter premultiplied samples across the azimuth seam.
+            const int w=views.envWidth,h=views.envHeight;
+            const float u=(atan2f(ray.y,ray.x)*.159154943f+.5f)*w-.5f;
+            const float v=(atan2f(ray.z,hypotf(ray.x,ray.y))+.16f)*h-.5f;
+            const int x=int(floorf(u)),y=int(floorf(v));
+            const float dx=u-x,dy=v-y;
+            float3 sum{};
+            float mass=0;
+            for(int j=0;j<4;++j) {
+                const int a=(w+x+(j&1))%w,b=y+(j>>1);
+                if(b<0 || b>=h) continue;
+                const auto p=views.env[b*w+a],q=views.env[(b+h)*w+a];
+                const float c=(j&1 ? dx : 1-dx)*(j&2 ? dy : 1-dy)/255;
+                const float r=c*(1-views.mix)*p.w,s=c*views.mix*q.w;
+                mass+=r+s;
+                sum=plus(sum,{float(p.x),float(p.y),float(p.z)},r);
+                sum=plus(sum,{float(q.x),float(q.y),float(q.z)},s);
+            }
+            const float weight=sw>0 ? .35f : fw>0 ? .50f : 1.f/fmaxf(.24f,mass);
+            bg=plus(times3(bg,1-weight*mass),sum,weight);
+        } else if(views.env) {
             const int w=views.envWidth,h=views.envHeight;
             const int u=int((atan2f(ray.y,ray.x)*.159154943f+.5f)*w)%w;
             const int v=int((atan2f(ray.z,hypotf(ray.x,ray.y))+.16f)*h);
@@ -256,7 +282,8 @@ __global__ void texturePass(MeshView m,Views views,const float* depth,const unsi
                 bg=plus(times3(bg,1-weight*(a+b)),learned,weight);
             }
         }
-        color=plus(color,bg,t);
+        if(fallbackBuffer) fallbackBuffer[i]=toByte(bg);
+        else color=plus(color,bg,t);
     }
     pixels[i]=toByte(color);
 }
@@ -271,10 +298,11 @@ struct History {
 };
 
 __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* depth,
-                          const unsigned* owners,uchar3* dst,float* staticDepth) {
+                          const unsigned* owners,uchar3* dst,float* staticDepth,const unsigned* moving) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=m.width*m.height) return;
-    dst[i]=src[i];
+    // Rigid panels were already reprojected in their own local frames.
+    if(!moving || !moving[i]) dst[i]=src[i];
     const float z=depth[i];
     const bool valid=!owners[i] && z>1 && z<64;
     staticDepth[i]=valid ? z : 0;
@@ -318,10 +346,31 @@ __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* 
 // Apply only the low-frequency component of the temporal correction.
 // The high-frequency component comes from the current camera and Gaussian
 // observations. Keep this pass out of the feedback loop.
-__global__ void recoverDetail(int width,int height,const uchar3* stable,const float* depth,const uchar3* colors,uchar3* dst) {
+__global__ void recoverDetail(int width,int height,const uchar3* stable,const float* depth,const uchar3* colors,
+                              uchar3* dst,const unsigned* moving) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=width*height) return;
     dst[i]=colors[i];
+    if(moving && moving[i]) {
+        // Keep this frame's edges on rims and lights. Apply only the
+        // coherent colour correction across the same visible body panel.
+        const int x=i%width,y=i/width;
+        const unsigned ref=moving[i];
+        float3 delta{};
+        float total=0;
+        for(int v=-2;v<=2;++v) for(int u=-2;u<=2;++u) {
+            if(x+u<0 || x+u>=width || y+v<0 || y+v>=height) continue;
+            const int j=i+u+v*width;
+            const unsigned hit=moving[j];
+            if((hit>>16)!=(ref>>16)) continue;
+            const float dz=abs(int(hit&65535)-int(ref&65535));
+            const float w=sat(1.5f-.004f*dz);
+            delta=plus(delta,plus(toFloat(stable[j]),toFloat(colors[j]),-1),w);
+            total+=w;
+        }
+        dst[i]=toByte(plus(toFloat(colors[i]),delta,1/total));
+        return;
+    }
     if(depth[i]<=0) return;
     const int x=i%width,y=i/width;
     const auto now=toFloat(colors[i]);

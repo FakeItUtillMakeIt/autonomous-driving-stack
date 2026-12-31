@@ -48,7 +48,7 @@ def main():
     parser.add_argument("--dump-cameras", action="store_true")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--layers", type=Path, help="Matched neural scene layers")
-    source.add_argument("--gaussian-scene", type=Path, help="Native RVGS v1/v2 scene for this recording")
+    source.add_argument("--gaussian-scene", type=Path, help="Native RVGS v1, v2 or height-aligned v3 scene")
     parser.add_argument("--gaussian-background", choices=("distant", "black", "online"),
                         help="Fill unobserved regions with distant camera rays (default), black or online RGB")
     parser.add_argument("--gaussian-refine", action="store_true",
@@ -62,13 +62,19 @@ def main():
                         help="Continue an existing SQLite map in a new output directory")
     parser.add_argument("--incremental-map", action="store_true",
                         help="Persist measured RGB and occupancy tiles and render rolling surface splats")
+    parser.add_argument("--vehicle-textures", type=Path, help="Baked vehicle-local multi-view texture atlas")
+    parser.add_argument("--static-textures", type=Path, help="Calibrated static texture atlas for aligned RVGS v3")
     parser.add_argument("--texture-history", action="store_true",
                         help="Reproject recent static RGB-D observations into native quality 79")
-    parser.add_argument("--live-actors", action="store_true", help="Drive RVGS v2 actors from current tracks")
+    parser.add_argument("--live-actors", action="store_true", help="Drive layered RVGS v2/v3 actors from current tracks")
     parser.add_argument("--static-budget", type=int, help="GPU static page budget, rounded down to 4096")
     parser.add_argument("--environment", type=Path, help="Fitted direction map and camera gains")
     parser.add_argument("--azimuth", type=float)
     parser.add_argument("--orbit-dps", type=float, help="Rotate the camera around the ego in degrees per second")
+    parser.add_argument("--orbit-clearance", type=float, default=0,
+                        help="Fade nearby static occluders in an external follow view (0..8 metres, default off)")
+    parser.add_argument("--ego-lighting", action="store_true",
+                        help="Use surrounding light and antialias the exterior ego model")
     parser.add_argument("--temporal-covariance", action="store_true")
     parser.add_argument("--interactive", action="store_true", help="Open the native viewer, V toggles virtual view")
     parser.add_argument("--perception", action="store_true",
@@ -225,6 +231,14 @@ def main():
         m.update(dense_splat_budget=24000, dense_keyframes=3)
         v.update(render3d_width=1280, render3d_height=720, view3d_environment_height=432,
                  view3d_delay_ms=210, view3d_adaptive_delay=False, view3d_history=4)
+    if args.vehicle_textures:
+        if args.gaussian_quality != 79 or not args.vehicle_textures.is_file():
+            parser.error("--vehicle-textures requires an atlas file and --gaussian-quality 79")
+        v["view3d_vehicle_textures"] = str(args.vehicle_textures.resolve())
+    if args.static_textures:
+        if args.gaussian_quality != 79 or not args.static_textures.is_file():
+            parser.error("--static-textures requires an atlas file and --gaussian-quality 79")
+        v["view3d_static_textures"] = str(args.static_textures.resolve())
     if args.texture_history:
         if args.gaussian_quality != 79:
             parser.error("--texture-history requires --gaussian-quality 79")
@@ -249,6 +263,14 @@ def main():
         v["view3d_azimuth"]=args.azimuth
     if args.orbit_dps is not None:
         v.update(view3d_auto_rotate=True, view3d_orbit_dps=args.orbit_dps)
+    if args.ego_lighting:
+        if not args.gaussian_refine or not v.get("view3d_vehicle_asset") or not v.get("view3d_ego_vehicle"):
+            parser.error("--ego-lighting requires a visible ego vehicle asset and native refinement")
+        v["view3d_ego_lighting"] = True
+    if args.orbit_clearance:
+        if not args.gaussian_refine or not 0 < args.orbit_clearance <= 8:
+            parser.error("--orbit-clearance needs native Gaussian refinement and 0..8 metres")
+        v["view3d_orbit_clearance"] = args.orbit_clearance
     if args.perception:
         v.update(view3d_perception=True, view3d_path_only=False)
     if args.virtual:

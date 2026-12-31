@@ -75,12 +75,15 @@ def main():
     if args.holdout < 2 or args.out.suffix != '.ply' or args.out.exists():
         parser.error('Choose a new .ply path and an interval >=2')
     cv2.setNumThreads(1)
-    model = Recording(args.model)
+    model = Recording(args.model, allow_aligned=True)
     model.check_holdout(args.holdout)
     frames = json.loads((args.scene/'cameras.json').read_text())['frames']
     if [f['lidar_timestamp']*1000 for f in frames] != model.times.tolist():
         raise ValueError('Model clock mismatch')
     route = np.loadtxt(args.scene/'poses.csv', ndmin=2)[:, [4, 8, 12]]
+    offsets = -model.poses[:, 0, 2] if model.aligned else None
+    if offsets is not None:
+        route[:, 2] += offsets
     center = (route.max(0)+route.min(0))/2
     radius = max(180., 3*np.linalg.norm(route-center, axis=1).max())
     cloud = model.cloud()
@@ -88,7 +91,7 @@ def main():
     sh = torch.cat([static['dc'][:, None], static['sh']], 1)
     scales, opacity = static['log_scale'].exp(), static['opacity'].sigmoid()
     _, train, _ = observations(args.scene, 4, len(frames), args.holdout,
-                               exclude_repeats=True, align_masks=True)
+                               exclude_repeats=True, align_masks=True, height_offsets=offsets)
     acc = np.zeros((HEIGHT*WIDTH, 4), np.float32)
     for i, (k, view, photo, mask, _) in enumerate(train):
         rgb, alpha, _ = rasterization(static['xyz'], static['quat'], scales, opacity, sh,

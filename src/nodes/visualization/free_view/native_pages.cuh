@@ -91,7 +91,7 @@ public:
                 return d;
             };
             const float x=dot(0),y=dot(3),z=dot(6),r=l.radius;
-            if(z+r<.4f || z-r>std::min(view.far_plane,65.f) ||
+            if(z+r<.4f || z-r>view.far_plane ||
                std::abs(x)>z*sx+r*std::sqrt(1+sx*sx) ||
                std::abs(y)>z*sy+r*std::sqrt(1+sy*sy)) continue;
             visible.emplace_back(std::sqrt(x*x+y*y+z*z)-r,int(i));

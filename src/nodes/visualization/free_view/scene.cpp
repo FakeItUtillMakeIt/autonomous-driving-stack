@@ -268,8 +268,10 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
         std::future<VehicleLayer> body;
         if ((resident || (camera.gaussian_refine && surfaces && history)) && camera.ego_vehicle && camera.vehicle) {
             const float height=simulation_time<0 ? -surfaces->plane[2] : 1.84f;
+            if (camera.ego_lighting && !history->vehicle) history->vehicle=makeVehicleDevice();
             body=std::async(std::launch::async,[&,height,motion=history->wheels] {
-                return prepareVehicle(output,pose,height,*camera.vehicle,motion,surfaces->ego_light);
+                return prepareVehicle(output,pose,height,*camera.vehicle,motion,surfaces->ego_light,
+                                      camera.ego_lighting ? surfaces.get() : nullptr,history->vehicle.get());
             });
         }
         if (!direct && gpu && (!points->empty() || textured)) {
@@ -343,6 +345,12 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                 refinement.temporal=camera.taa;
                 refinement.reset=reset_map;
                 refinement.pose_source=int(pose.pose_source);
+                if (camera.follow && camera.orbit_clearance>0) {
+                    // Leave room for the entire ego vehicle as the user zooms or pans.
+                    const float ego_depth=mesh.axes[6]*(pose.ego_x-mesh.eye[0])+
+                        mesh.axes[7]*(pose.ego_y-mesh.eye[1])+mesh.axes[8]*(pose.ego_z-mesh.eye[2]);
+                    refinement.static_clearance=std::clamp(ego_depth-3.5f,0.f,camera.orbit_clearance);
+                }
                 if (refinement.quality>=74 && surfaces && !surfaces->sky.empty()) {
                     static_assert(sizeof(GridVertex)==sizeof(SurfaceVertex) &&
                                   offsetof(GridVertex,pad)==offsetof(SurfaceVertex,kind) &&

@@ -55,7 +55,7 @@ public:
         }
     }
 
-    void select(const MeshView& m,Views& views,uint64_t frame,uint64_t stamp) {
+    void select(const MeshView& m,Views& views,uint64_t frame,uint64_t stamp,const std::vector<float>& staticZ) {
         if(keys[active].valid)
             std::copy_n(views.cameras,views.count,keys[active].cameras);
         // Choose the closest optical centre for each lens, then the best three lenses.
@@ -63,22 +63,23 @@ public:
         std::vector<Candidate> ranked;
         for(int k=0;k<views.count;++k) {
             float best=1.e6f;
-            const NativeCamera* chosen=nullptr;
+            NativeCamera chosen{};
             for(const auto& item:keys) {
                 if(!item.valid || item.frame>=frame || item.stamp>=stamp ||
                    stamp-item.stamp>3500000000ULL) continue;
-                const auto& c=item.cameras[k];
+                auto c=item.cameras[k];
+                if(!staticZ.empty()) c.eye[2]+=staticZ[frame]-staticZ[item.frame];
                 const auto* a=c.rays+6;
                 float aim=0;
                 for(int j=0;j<3;++j) aim+=a[j]*m.axes[6+j];
                 const float d=distance2(m.eye,c.eye);
                 const float score=d+12.f*(1-aim);
                 if(aim>.12f && d<36 && score<best) {
-                    chosen=&c;
+                    chosen=c;
                     best=score;
                 }
             }
-            if(chosen) ranked.push_back({best,*chosen});
+            if(best<1.e6f) ranked.push_back({best,chosen});
         }
         std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.score<b.score;});
         for(size_t i=0;i<std::min<size_t>(3,ranked.size());++i)

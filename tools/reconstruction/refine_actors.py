@@ -24,17 +24,20 @@ else:
 
 
 class Recording:
-    def __init__(self, path):
+    def __init__(self, path, *, allow_aligned=False):
         self.path = path
         with path.open('rb') as f:
             header = f.read(24)
             if len(header) != 24:
                 raise ValueError('Short RVGS header')
             magic, n, frames, tracks, coeffs = struct.unpack('<8s4I', header)
-            layered = magic == b'RVGS0002'
+            self.aligned = magic == b'RVGS0003'
+            if self.aligned and not allow_aligned:
+                raise ValueError('This operation requires an unaligned recording, use the original RVGS v2')
+            layered = self.aligned or magic == b'RVGS0002'
             width = 7 if layered else 5
             size = 24 + frames*(8+4*width*tracks) + n*(44+12*coeffs) + tracks*layered
-            if (magic not in (b'RVGS0001', b'RVGS0002') or not min(n, frames, tracks) or coeffs not in (4, 9, 16)
+            if (not (layered or magic == b'RVGS0001') or not min(n, frames, tracks) or coeffs not in (4, 9, 16)
                     or path.stat().st_size != size):
                 raise ValueError('Invalid RVGS header or file size')
             self.times = np.fromfile(f, '<u8', frames)
@@ -42,7 +45,7 @@ class Recording:
             self.layers = np.fromfile(f, 'u1', tracks) if layered else None
             self.poses = np.fromfile(f, '<f4', frames*tracks*width).reshape(frames, tracks, width)
             if layered:
-                validate_layers(self.layers, self.poses)
+                validate_layers(self.layers, self.poses, aligned=self.aligned)
             self.header = header
             self.geom = np.fromfile(f, '<f4', n*10).reshape(n, 10)
             self.sh = np.fromfile(f, '<f4').reshape(n, coeffs, 3)
@@ -134,9 +137,9 @@ class Recording:
         self.sh[rows] = data[:, 11:].reshape(len(rows), -1, 3)
         layered = self.poses.shape[2] == 7
         if layered:
-            validate_layers(self.layers, self.poses)
+            validate_layers(self.layers, self.poses, aligned=self.aligned)
         with path.open('xb') as out:
-            magic = b'RVGS0002' if layered else b'RVGS0001'
+            magic = b'RVGS0003' if self.aligned else b'RVGS0002' if layered else b'RVGS0001'
             out.write(magic+struct.pack('<I', len(self.ids))+self.header[12:])
             self.times.tofile(out)
             self.ids.tofile(out)
@@ -148,7 +151,7 @@ class Recording:
         return len(rows)
 
 
-def observations(scene, model, stride, *, layered=False):
+def observations(scene, model, stride, *, layered=False, with_context=False):
     capture = json.loads((scene/'cameras.json').read_text())
     frames = capture['frames']
     boxes = json.loads((scene/'offline_boxes.json').read_text())
@@ -201,6 +204,9 @@ def observations(scene, model, stride, *, layered=False):
                 if mask.sum() < 6:
                     continue
                 item = (i, actor, scene/cam['image'], k, view, x[mask], y[mask], z[mask], table, cam['timestamp'])
+                if with_context:
+                    other = front & (labels[idx] != actor)
+                    item = (item, (x[other], y[other], z[other]))
                 (test if held else train).append(item)
     if not train or not test:
         raise ValueError('Need visible vehicle returns in both training and holdout sets')

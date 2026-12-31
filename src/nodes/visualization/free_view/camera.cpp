@@ -46,6 +46,9 @@ Camera::Camera(const nlohmann::json& j) {
     taa=j.value("view3d_taa",gaussian_quality>=78);
     show_inset=j.value("view3d_show_inset",true);
     ego_vehicle = j.value("view3d_ego_vehicle",false);
+    ego_lighting = j.value("view3d_ego_lighting",false);
+    if (ego_lighting && (!ego_vehicle || !vehicle || !gaussian_refine))
+        throw std::invalid_argument("Ego lighting requires a visible vehicle asset and native refinement");
     lens.width = j.value("render3d_width", 960);
     lens.height = j.value("render3d_height", 540);
     if (lens.width < 8 || lens.height < 8 || lens.width > 4096 || lens.height > 4096)
@@ -63,6 +66,9 @@ Camera::Camera(const nlohmann::json& j) {
     azimuth = setting(j, "view3d_azimuth", azimuth, -3600, 3600);
     elevation = setting(j, "view3d_elevation", elevation, -89, 90);
     speed = setting(j, "view3d_orbit_dps", speed, -360, 360);
+    orbit_clearance = setting(j, "view3d_orbit_clearance", 0, 0, 8);
+    if (orbit_clearance && !gaussian_refine)
+        throw std::invalid_argument("Orbit clearance requires native Gaussian refinement");
     if (j.contains("view3d_target")) {
         const auto& a = j.at("view3d_target");
         if (!a.is_array() || a.size()!=3) throw std::invalid_argument("view3d_target");
@@ -90,6 +96,12 @@ Camera::Camera(const nlohmann::json& j) {
         throw std::invalid_argument("Texture history requires native quality 79");
     options.static_budget=j.value("view3d_static_budget",0u);
     if (options.static_budget && scene.empty()) throw std::invalid_argument("Paging requires RVGS");
+    options.vehicle_textures=j.value("view3d_vehicle_textures","");
+    if(!options.vehicle_textures.empty() && (!gaussian_refine || gaussian_quality!=79))
+        throw std::invalid_argument("Vehicle textures require native quality 79");
+    options.static_textures=j.value("view3d_static_textures","");
+    if(!options.static_textures.empty() && (!gaussian_refine || gaussian_quality!=79))
+        throw std::invalid_argument("Static textures require native quality 79");
     options.motion=j.value("view3d_articulation_file","");
     if (!options.motion.empty() && !gaussian_refine)
         throw std::invalid_argument("Articulation requires native refinement");

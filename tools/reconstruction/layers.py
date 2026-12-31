@@ -80,11 +80,16 @@ def object_table(boxes, count):
     return table
 
 
-def validate_layers(layers, poses):
+def validate_layers(layers, poses, *, aligned=False):
     if (layers[0] != 0 or (layers[1:] == 0).any() or (layers >= len(LAYER_NAMES)).any()
             or not np.isfinite(poses).all()):
         raise ValueError('Invalid RVGS layers or poses')
     norms = np.linalg.norm(poses[..., 3:], axis=-1)
+    background = poses[:, 0].copy()
+    if aligned:
+        # V3 uses only the vertical translation of the static layer to
+        # register it back into each scan's original map coordinates.
+        background[1:, 2] = 0
     if (np.any((norms != 0) & (np.abs(norms-1) > 1.e-4)) or
-            not np.all(poses[:, 0] == [0, 0, 0, 1, 0, 0, 0])):
+            not np.all(background == [0, 0, 0, 1, 0, 0, 0])):
         raise ValueError('Expected unit or absent quaternions and fixed background')

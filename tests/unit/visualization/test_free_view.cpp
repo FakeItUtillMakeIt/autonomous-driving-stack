@@ -108,6 +108,293 @@ TEST(FreeView, LayeredSceneAppliesPitchToCentersAndCovariance) {
     EXPECT_LT(image(24,20)[0],5);
 }
 
+TEST(FreeView, AlignedSceneInterpolatesOnlyStaticHeightAndChecksTextureCoordinates) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-aligned.rvgs";
+    const std::string atlas=path.string()+".bin";
+    const uint64_t times[]={100000000,200000000};
+    auto writeScene=[&](const char* version,float first,float x){
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){out.write(reinterpret_cast<const char*>(&data),sizeof(data));};
+        out.write(version,8);
+        const unsigned header[]={2,2,2,4},ids[]={0,1};
+        const unsigned char types[]={0,1};
+        const float poses[]={0,0,first,1,0,0,0, 1,0,4,1,0,0,0, x,0,2,1,0,0,0, 1,0,4,1,0,0,0};
+        const float geometry[]={0,0,5,.02,0,0,.02,0,.01,.99, 0,0,0,.01,0,0,.01,0,.01,.99};
+        const float sh[24]={};
+        write(header); write(times); write(ids); write(types); write(poses); write(geometry); write(sh);
+    };
+    writeScene("RVGS0002",0,0);
+    EXPECT_THROW(loadNativeScene(path.string()),std::runtime_error);
+    writeScene("RVGS0003",1,0);
+    EXPECT_THROW(loadNativeScene(path.string()),std::runtime_error);
+    writeScene("RVGS0003",0,1);
+    EXPECT_THROW(loadNativeScene(path.string()),std::runtime_error);
+    writeScene("RVGS0003",0,0);
+    MeshView m{41,41,40,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    NativeRefinement ref;
+    ref.quality=79;
+    cv::Mat3b image(41,41);
+    cv::Mat1f depth(41,41);
+    auto draw=[&](const NativeOptions& options,int frame,int64_t motion) {
+        ref.motion_ns=motion;
+        loadNativeScene(path.string(),options)->render(m,frame,times[frame],image.data,depth.ptr<float>(),
+                                                      false,nullptr,&ref);
+        EXPECT_NEAR(depth(20,30),4,.001);
+    };
+    for(unsigned budget:{0u,4096u}) {
+        NativeOptions opts;
+        opts.static_budget=budget;
+        // Optional external-camera clearance removes the nearer post, but
+        // keeps the actual car even when its depth is smaller than the post's.
+        ref.static_clearance=6.5f;
+        draw(opts,0,0);
+        EXPECT_GT(depth(20,20),1.e20f);
+        ref.static_clearance=0;
+        draw(opts,0,0);
+        EXPECT_NEAR(depth(20,20),5,.001);
+        draw(opts,0,50000000);
+        EXPECT_NEAR(depth(20,20),6,.001);
+        draw(opts,1,-50000000);
+        EXPECT_NEAR(depth(20,20),6,.001);
+        draw(opts,1,0);
+        EXPECT_NEAR(depth(20,20),7,.001);
+    }
+    const auto plain=image.clone();
+    const auto z=depth.clone();
+    auto bake=[&](uint64_t stamp,float shift,unsigned short mm,unsigned offset){
+        std::ofstream out(atlas,std::ios::binary);
+        auto write=[&](const auto& data){out.write(reinterpret_cast<const char*>(&data),sizeof(data));};
+        out.write("RVST0001",8);
+        const unsigned header[]={2,2,1,72,72,2,2,1,1,4};
+        const float map[]={0,0,.2},offsets[]={0,shift},elevations[4]={};
+        // A surface at map Z=5 is at Z=7 in the second scan, even though
+        // the training lens has not moved in map coordinates.
+        const unsigned frame=0,blank[4]={};
+        const float camera[]={40,0,36,0, 0,40,36,0, 0,0,1,0, 0,0,0,40};
+        write(header); write(map); write(stamp); write(times[1]); write(offsets); write(elevations);
+        write(frame); write(camera);
+        for(int i=0;i<72*72;++i) {
+            const unsigned char pixel[]={160,122,96,255};
+            write(pixel); write(mm);
+        }
+        write(blank);
+        const float plane[]={0,0,20,0,0,-1,40,0,0,0,40,0};
+        const unsigned shape[]={2,2,offset};
+        write(plane); write(shape); write(blank);
+    };
+    NativeOptions opts;
+    opts.static_textures=atlas;
+    bake(1,-2,5000,0);
+    EXPECT_THROW(loadNativeScene(path.string(),opts),std::runtime_error);
+    bake(times[0],2,5000,0);
+    EXPECT_THROW(loadNativeScene(path.string(),opts),std::runtime_error);
+    bake(times[0],-2,5000,2);
+    EXPECT_THROW(loadNativeScene(path.string(),opts),std::runtime_error);
+    bake(times[0],-2,7000,0);
+    draw(opts,1,0);
+    EXPECT_EQ(image(20,20),plain(20,20));
+    bake(times[0],-2,5000,0);
+    draw(opts,1,0);
+    EXPECT_GT(image(20,20)[0],plain(20,20)[0]+10);
+    EXPECT_LT(image(20,20)[2],plain(20,20)[2]-10);
+    EXPECT_EQ(image(20,30),plain(20,30));
+    EXPECT_LT(cv::norm(depth,z,cv::NORM_INF),1.e-5);
+    std::filesystem::resize_file(atlas,std::filesystem::file_size(atlas)-1);
+    EXPECT_THROW(loadNativeScene(path.string(),opts),std::runtime_error);
+    std::filesystem::remove(path);
+    std::filesystem::remove(atlas);
+}
+
+TEST(FreeView, AlignedSurfacesKeepForegroundAndNeverInventGeometry) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-surfaces.rvgs";
+    NativeOptions opts;
+    opts.static_textures=path.string()+".bin";
+    const uint64_t stamp=186000000;
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){out.write(reinterpret_cast<const char*>(&data),sizeof(data));};
+        out.write("RVGS0003",8);
+        const unsigned header[]={2,1,2,4},ids[]={0,1};
+        const unsigned char types[]={0,1};
+        const float poses[]={0,0,0,1,0,0,0, 0,0,6,1,0,0,0};
+        // An opaque surface and a half-transparent foreground silhouette.
+        const float geometry[]={-.75,0,5,.01,0,0,.01,0,.01,.99, 0,0,0,.01,0,0,.01,0,.01,.50};
+        const float sh[24]={};
+        write(header); write(stamp); write(ids); write(types); write(poses); write(geometry); write(sh);
+    }
+    auto bake=[&](float wall_z) {
+        std::ofstream out(opts.static_textures,std::ios::binary);
+        auto write=[&](const auto& data){out.write(reinterpret_cast<const char*>(&data),sizeof(data));};
+        out.write("RVST0001",8);
+        const unsigned header[]={1,2,1,2,2,11,11,1,1,4};
+        const float map[]={-5,-5,1},offset=0,elevations[121]={};
+        const unsigned frame=0;
+        const float camera[]={40,0,1,0, 0,40,1,0, 0,0,1,0, 0,0,0,40};
+        write(header); write(map); write(stamp); write(offset); write(elevations);
+        write(frame); write(camera);
+        const unsigned char invalid[24]={},ground[]={200,100,60,255},wall[]={100,162,112,255};
+        write(invalid);
+        for(int i=0;i<121;++i) write(ground);
+        const float plane[]={-1,-.25f,wall_z,0,0,1,1,0,0,0,1,0};
+        const unsigned shape[]={2,2,0};
+        write(plane); write(shape);
+        for(int i=0;i<4;++i) write(wall);
+    };
+    MeshView m{41,41,40,65,{0,0,10},{1,0,0,0,-1,0,0,0,-1},{}};
+    NativeRefinement ref;
+    ref.quality=79;
+    cv::Mat3b image(41,41);
+    cv::Mat1f depth(41,41);
+    cv::Mat1b transmission(41,41);
+    auto draw=[&](const NativeOptions& options) {
+        loadNativeScene(path.string(),options)->render(m,0,stamp,image.data,depth.ptr<float>(),false,
+                                                      transmission.data,&ref);
+    };
+    draw({});
+    const auto z=depth.clone();
+    const auto foreground=image(20,14);
+    // The subpixel coverage filter changes the nominal 0.5 opacity.
+    const auto actor=image(20,20);
+    const float t=transmission(20,20)/255.f;
+    EXPECT_GT(t,.45f);
+    EXPECT_LT(t,.60f);
+    bake(4); // A hidden plane one metre behind the measured surface.
+    draw(opts);
+    EXPECT_EQ(image(20,14),foreground);
+    EXPECT_EQ(image(20,30),cv::Vec3b(200,100,60));
+    EXPECT_GT(depth(20,30),1.e20f);
+    EXPECT_NEAR(image(20,20)[0],actor[0]+t*200,1);
+    EXPECT_NEAR(image(20,20)[2],actor[2]+t*60,1);
+    EXPECT_EQ(cv::norm(depth,z,cv::NORM_INF),0);
+    bake(5);
+    draw(opts);
+    EXPECT_EQ(image(20,14),cv::Vec3b(100,162,112));
+    EXPECT_EQ(cv::norm(depth,z,cv::NORM_INF),0);
+    std::filesystem::remove(path);
+    std::filesystem::remove(opts.static_textures);
+}
+
+TEST(FreeView, VehicleAtlasFollowsOnlyVisibleRigidSurfaceAndPreservesDepth) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-vehicle-atlas.rvgs";
+    const std::string atlas=path.string()+".bin";
+    const uint64_t times[]={100000000,200000000};
+    const float poses[]={0,0,0,1,0,0,0, 0,0,5,1,0,0,0, 0,0,0,1,0,0,0, 1,0,5,1,0,0,0};
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(data),sizeof(data)); };
+        out.write("RVGS0002",8);
+        const unsigned header[]={2,2,2,4},ids[]={0,1};
+        const unsigned char types[]={0,1};
+        const float geometry[]={0,0,20,15,0,0,15,0,.01,.95, 0,0,0,.13,0,0,.13,0,.01,.88};
+        const float sh[24]={};
+        write(header); write(times); write(ids); write(types); write(poses); write(geometry); write(sh);
+    }
+    auto bake=[&](unsigned actor,unsigned offset,unsigned short mm,unsigned char confidence,float x,
+                  int panel=-1,float normal=1.f){
+        std::ofstream out(atlas,std::ios::binary);
+        auto write=[&](const auto& data){ out.write(reinterpret_cast<const char*>(&data),sizeof(data)); };
+        out.write(panel<0 ? "RVVT0001" : "RVVT0002",8);
+        const unsigned header[]={2,2,2,1,16},dims[]={actor,0,4,4,offset};
+        const float camera[]={40,0,2,10, 0,40,2,10, 0,0,1,5, 0,0,-5,40, x,0,5,1,0,0,0};
+        write(header);
+        if(panel>=0) {
+            const unsigned count[]={1,6};
+            write(count);
+        }
+        write(times); write(dims); write(camera);
+        for(int i=0;i<16;++i) {
+            const unsigned char bgr[]={194,128,65,confidence};
+            write(bgr); write(mm);
+        }
+        if(panel>=0) {
+            const float planes[]={normal,0,0,1, -1,0,0,1, 0,1,0,1, 0,-1,0,1, 0,0,1,.1f, 0,0,-1,.1f};
+            write(panel); write(planes);
+        }
+    };
+    NativeOptions options;
+    options.vehicle_textures=atlas;
+    bake(0,0,5000,255,0);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    bake(1,1,5000,255,0);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    bake(1,0,5000,255,1);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    MeshView m{41,41,40,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    NativeRefinement ref;
+    ref.quality=79;
+    ref.motion_ns=50000000;
+    auto sample=[&](const NativeOptions& opts,cv::Mat1f& depth){
+        cv::Mat3b image(41,41);
+        loadNativeScene(path.string(),opts)->render(m,0,times[0],image.data,depth.ptr<float>(),false,nullptr,&ref);
+        return image;
+    };
+    cv::Mat1f before(41,41),after(41,41);
+    const auto plain=sample({},before);
+    bake(1,0,5000,255,0);
+    const auto textured=sample(options,after);
+    // The displayed pose is halfway to the next scan. The background contributes
+    // to scene depth but must not shift the texture lookup off the car.
+    EXPECT_GT(before(20,24),6);
+    EXPECT_GT(textured(20,24)[0],plain(20,24)[0]+30);
+    EXPECT_LT(textured(20,24)[2],plain(20,24)[2]-30);
+    EXPECT_EQ(textured(20,20),plain(20,20));
+    EXPECT_LT(cv::norm(before,after,cv::NORM_INF),1.e-5);
+    bake(1,0,4000,255,0);
+    EXPECT_EQ(cv::norm(sample(options,after),plain,cv::NORM_INF),0);
+    bake(1,0,5000,0,0);
+    EXPECT_EQ(cv::norm(sample(options,after),plain,cv::NORM_INF),0);
+    bake(1,0,5000,255,0,0);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    bake(1,0,5000,255,0,1,1.8f);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    bake(1,0,5000,255,0,1);
+    const auto fitted=sample(options,after);
+    EXPECT_GT(fitted(20,24)[0],plain(20,24)[0]+20);
+    EXPECT_EQ(fitted(20,20),plain(20,20));
+    EXPECT_LT(cv::norm(before,after,cv::NORM_INF),1.e-5);
+    // A new live track consuming the same recorded asset cannot see its
+    // predecessor's texture history, even across sub-frame interpolation.
+    options.live=true;
+    auto renderer=loadNativeScene(path.string(),options);
+    LiveActors live;
+    live.shifts.resize(2);
+    live.shifts[1].track=5;
+    ref.live=&live;
+    ref.temporal=true;
+    ref.cameras=1;
+    ref.grid_width=2; ref.grid_height=2;
+    ref.ground_height=1;
+    unsigned char bgr[8*8*3]={};
+    GridVertex grid[4]={};
+    ref.views[0].bgr=bgr;
+    ref.views[0].grid=grid;
+    ref.motion_ns=0;
+    auto liveFrame=[&](int frame) {
+        cv::Mat3b out(41,41);
+        renderer->render(m,frame,times[frame],out.data,after.ptr<float>(),false,nullptr,&ref);
+        return out;
+    };
+    const auto first=liveFrame(0);
+    EXPECT_GT(first(20,20)[0],150);
+    live.shifts[1].track=6;
+    const auto changed=liveFrame(1);
+    ref.reset=true;
+    const auto reset=liveFrame(1);
+    EXPECT_EQ(changed(20,28),reset(20,28));
+    EXPECT_EQ(changed(20,20),reset(20,20));
+    EXPECT_GT(changed(20,28)[0],150);
+    ref.reset=false;
+    live.shifts[1].track=-1;
+    EXPECT_LT(liveFrame(1)(20,28)[0],150);
+    std::filesystem::resize_file(atlas,std::filesystem::file_size(atlas)-1);
+    EXPECT_THROW(loadNativeScene(path.string(),options),std::runtime_error);
+    std::filesystem::remove(path);
+    std::filesystem::remove(atlas);
+}
+
 TEST(FreeView, PagedLiveActorsMatchOnceAndKeepMeasuredGeometry) {
     if (!cudaAvailable()) GTEST_SKIP();
     const auto path=std::filesystem::temp_directory_path()/"test-live-pages.rvgs";
@@ -3169,6 +3456,49 @@ TEST(FreeView, ConcurrentVehicleMatchesSerialIncludingOcclusionAndShadow) {
     EXPECT_EQ(cv::norm(a,b,cv::NORM_INF),0);
     EXPECT_EQ(cv::norm(z,other,cv::NORM_INF),0);
     EXPECT_EQ(other(65,120),2.f);
+}
+
+TEST(FreeView, EgoLightingAntialiasesOnlyVisibleVehicleSamples) {
+    if(!cudaAvailable()) GTEST_SKIP();
+    auto device=makeVehicleDevice();
+    Render3DConfig view;
+    view.width=241; view.height=141; view.fov_deg=46; view.max_distance=100;
+    view.view_pos={-6,0,3}; view.view_target={0,0,-1};
+    core::TemporalOccupancyPacket pose{};
+    VehicleAsset asset;
+    VehicleAsset::Part part{};
+    part.vertices={{-2,-1,0},{-2,1,0},{-2,0,2}};
+    part.normals.assign(3,cv::Vec3f(-1,0,0));
+    part.triangles={{0,1,2}};
+    part.base={.25f,.32f,.38f};
+    part.roughness=.17f;
+    part.metallic=.55f;
+    asset.parts.push_back(part);
+    CameraSurfaces s;
+    s.sky.emplace_back();
+    s.sky[0].rays={-16,4,0,-16,0,4,-1,0,0};
+    s.pixels.emplace_back(32,32,cv::Vec3b(240,30,30));
+    const auto blue=prepareVehicle(view,pose,1.84f,asset,{},1,&s,device.get());
+    s.pixels.front().setTo(cv::Scalar(30,30,240));
+    const auto red=prepareVehicle(view,pose,1.84f,asset,{},1,&s,device.get());
+    ASSERT_FALSE(blue.coverage.empty());
+    EXPECT_LT(blue.coverage.total(),size_t(view.width*view.height));
+    EXPECT_GT(cv::countNonZero((blue.coverage>0)&(blue.coverage<VehicleDevice::samples)),10);
+    EXPECT_EQ(cv::norm(blue.z,red.z,cv::NORM_INF),0);
+    EXPECT_EQ(cv::norm(blue.coverage,red.coverage,cv::NORM_INF),0);
+    const auto center=cv::Point(120,97)-blue.origin;
+    ASSERT_TRUE(cv::Rect(cv::Point(),blue.coverage.size()).contains(center));
+    ASSERT_EQ(blue.coverage(center),VehicleDevice::samples);
+    EXPECT_GT(blue.color(center)[0],red.color(center)[0]+10);
+    EXPECT_LT(blue.color(center)[2],red.color(center)[2]-10);
+    cv::Mat1f z(view.height,view.width,1.e30f);
+    z.colRange(115,125).setTo(2.f);
+    cv::Mat3b image(z.size(),cv::Vec3b(75,80,110));
+    composite(view,pose,nullptr,true,{},image,z,nullptr,Layers::Off,{},nullptr,-1,nullptr,
+              &asset,{},nullptr,true,true,&blue);
+    EXPECT_EQ(z(97,120),2.f);
+    EXPECT_EQ(image(97,120),cv::Vec3b(75,80,110));
+    EXPECT_LT(z(97,110),10.f);
 }
 
 TEST(FreeView, CalibratedSweepRequiresTextureVisibilityAndWeakSourceDepth) {

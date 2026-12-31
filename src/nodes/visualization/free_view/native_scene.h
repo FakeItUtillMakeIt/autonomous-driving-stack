@@ -42,6 +42,8 @@ struct NativeRefinement {
     float inverse[9]{};
     const unsigned char* road=nullptr; // packed BGR + validity, host memory
     int width=0,height=0;
+    // Optional near-plane fade of static scenery in the external follow camera.
+    float static_clearance=0;
 };
 
 // Immutable scene parameters and a reusable CUDA workspace shared by camera copies.
@@ -62,6 +64,7 @@ struct NativeOptions {
     std::string environment,motion;
     unsigned static_budget=0;
     bool live=false, texture_history=false;
+    std::string vehicle_textures,static_textures;
 };
 
 std::shared_ptr<NativeScene> loadNativeScene(const std::string& path,const NativeOptions& options={});

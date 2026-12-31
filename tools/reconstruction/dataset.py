@@ -70,7 +70,7 @@ def static_scan(world, boxes):
 
 
 def observations(scene, scale, limit, stride, held_only=False, actors_only=False, *, exclude_repeats=False,
-                 align_masks=False):
+                 align_masks=False, height_offsets=None):
     if actors_only and not held_only:
         raise ValueError("Actor masks are for held-out evaluation only")
     frames = json.loads((scene/'cameras.json').read_text())['frames'][:limit]
@@ -78,6 +78,9 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
     poses = np.loadtxt(scene/'poses.csv', ndmin=2)
     if len(frames) < stride or len(boxes) < len(frames) or len(poses) < len(frames):
         raise ValueError('Insufficient frames, poses or moving masks')
+    if height_offsets is not None and (len(height_offsets) != len(frames) or actors_only
+                                       or not np.isfinite(height_offsets).all()):
+        raise ValueError('Height alignment requires one finite offset per frame and static observations')
     if align_masks:
         tracks = 2+max((b[0] for group in boxes for b in group), default=-1)
         tables = quaternion_poses(np.stack([object_table(group, tracks) for group in boxes[:len(frames)]]))
@@ -135,8 +138,15 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
                 mask[y[front], x[front]] = 1
             good = (mask[y, x] > 0) & (z <= depth[y, x]+.04)
             depth[~np.isfinite(depth) | (mask == 0)] = 0
+            # A common vertical translation of the scan and lens preserves all
+            # projected pixels, dynamic masks and camera-space depth targets.
+            if height_offsets is not None:
+                view[:3, 3] -= height_offsets[index]*view[:3, 2]
             if not held:
-                samples.append(np.column_stack((xyz[ids[good]], image[y[good], x[good], ::-1]/255)).astype('f'))
+                points = xyz[ids[good]]
+                if height_offsets is not None:
+                    points[:, 2] += height_offsets[index]
+                samples.append(np.column_stack((points, image[y[good], x[good], ::-1]/255)).astype('f'))
             (test if held else train).append((k, view, image[:, :, ::-1].copy(), mask, depth))
     if not held_only and not train:
         raise ValueError('No training exposures remain outside the holdout')

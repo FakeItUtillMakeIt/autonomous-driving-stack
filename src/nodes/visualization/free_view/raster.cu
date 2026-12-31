@@ -471,6 +471,88 @@ __global__ void resolveTemporal(TemporalWarp warp, int w, int h, bool blend, boo
                              __float2int_rn(a.z+weight*dr));
 }
 
+// One block per face. A packed depth/colour update is race-free even for
+// the narrow strips that form the running lights and the wheel spokes.
+__global__ void vehicleFaces(const VehicleFace* faces,int width,int height,Fragment* surface) {
+    const auto& face=faces[blockIdx.x];
+    const auto a=face.a,b=face.b,c=face.c;
+    if(!(a.z>0 && b.z>0 && c.z>0)) return;
+    const int left=__float2int_ru(fmaxf(0,fminf(a.x,fminf(b.x,c.x))));
+    const int top=__float2int_ru(fmaxf(0,fminf(a.y,fminf(b.y,c.y))));
+    const int right=__float2int_rd(fminf(width-1,fmaxf(a.x,fmaxf(b.x,c.x))));
+    const int bottom=__float2int_rd(fminf(height-1,fmaxf(a.y,fmaxf(b.y,c.y))));
+    if(left>right || top>bottom) return;
+    const float bx=b.x-a.x,by=b.y-a.y,cx=c.x-a.x,cy=c.y-a.y;
+    const float det=bx*cy-by*cx;
+    if(!(fabsf(det)>1.e-5f)) return;
+    const int w=right-left+1;
+    for(int i=threadIdx.x;i<w*(bottom-top+1);i+=blockDim.x) {
+        const int x=left+i%w,y=top+i/w;
+        const float u=((x-a.x)*cy-(y-a.y)*cx)/det;
+        const float v=((y-a.y)*bx-(x-a.x)*by)/det;
+        if(u<-.0001f || v<-.0001f || u+v>1.0001f) continue;
+        const float wa=(1-u-v)/a.z,wb=u/b.z,wc=v/c.z;
+        const float z=1/(wa+wb+wc);
+        const unsigned color=channel((a.b*wa+b.b*wb+c.b*wc)*z) |
+            (channel((a.g*wa+b.g*wb+c.g*wc)*z)<<8) | (channel((a.r*wa+b.r*wb+c.r*wc)*z)<<16);
+        atomicMin(surface+y*width+x,(Fragment(__float_as_uint(z))<<32)|color);
+    }
+}
+
+__global__ void resolveVehicle(const Fragment* surface,int w,int n,uchar3* rgb,float* depth,
+                               unsigned char* coverage) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n) return;
+    constexpr int s=VehicleDevice::scale;
+    const int x=s*(i%w),y=s*(i/w);
+    unsigned b=0,g=0,r=0,count=0;
+    float front=1.e30f;
+    #pragma unroll
+    for(int k=0;k<s*s;++k) {
+        const Fragment f=surface[(y+k/s)*w*s+x+k%s];
+        if(f==~Fragment(0)) continue;
+        front=fminf(front,__uint_as_float(unsigned(f>>32)));
+        ++count;
+        b+=f&255; g+=(f>>8)&255; r+=(f>>16)&255;
+    }
+    depth[i]=front;
+    coverage[i]=count;
+    const float mean=1.f/max(1u,count);
+    rgb[i]=make_uchar3(channel(b*mean),channel(g*mean),channel(r*mean));
+}
+
+class CudaVehicle final:public VehicleDevice {
+    Buffer<VehicleFace> faces;
+    Buffer<Fragment> surface;
+    Buffer<uchar3> pixels;
+    Buffer<float> depth;
+    Buffer<unsigned char> coverage;
+    cudaStream_t stream=nullptr;
+public:
+    ~CudaVehicle() override { if(stream) cudaStreamDestroy(stream); }
+    bool render(const VehicleFace* src,size_t count,int w,int h,
+                unsigned char* bgr,float* z,unsigned char* alpha) override {
+        if(!count || count>1000000 || w<1 || h<1 || size_t(w)*h>500000 || !src || !bgr || !z || !alpha)
+            return false;
+        const int n=w*h;
+        if(!stream && cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)!=cudaSuccess) return false;
+        if(!faces.resize(count) || !surface.resize(n*samples) || !pixels.resize(n) ||
+           !depth.resize(n) || !coverage.resize(n)) return false;
+        if(cudaMemcpyAsync(faces.ptr,src,count*sizeof(VehicleFace),cudaMemcpyHostToDevice,stream)!=cudaSuccess)
+            return false;
+        bool ok=cudaMemsetAsync(surface.ptr,255,n*samples*sizeof(Fragment),stream)==cudaSuccess;
+        if(ok) {
+            vehicleFaces<<<count,128,0,stream>>>(faces.ptr,w*scale,h*scale,surface.ptr);
+            resolveVehicle<<<(n+255)/256,256,0,stream>>>(surface.ptr,w,n,pixels.ptr,depth.ptr,coverage.ptr);
+            ok=cudaGetLastError()==cudaSuccess &&
+               cudaMemcpyAsync(bgr,pixels.ptr,n*sizeof(uchar3),cudaMemcpyDeviceToHost,stream)==cudaSuccess &&
+               cudaMemcpyAsync(z,depth.ptr,n*sizeof(float),cudaMemcpyDeviceToHost,stream)==cudaSuccess &&
+               cudaMemcpyAsync(alpha,coverage.ptr,n,cudaMemcpyDeviceToHost,stream)==cudaSuccess;
+        }
+        return cudaStreamSynchronize(stream)==cudaSuccess && ok;
+    }
+};
+
 class CudaHistory final:public TemporalDevice {
     Buffer<uchar3> rgb[2];
     Buffer<float> z[2],mask;
@@ -513,6 +595,10 @@ std::shared_ptr<DisplayDevice> makeDisplayDevice() {
 
 std::shared_ptr<TemporalDevice> makeTemporalDevice() {
     return std::make_shared<CudaHistory>();
+}
+
+std::shared_ptr<VehicleDevice> makeVehicleDevice() {
+    return std::make_shared<CudaVehicle>();
 }
 
 bool prepareCuda() {

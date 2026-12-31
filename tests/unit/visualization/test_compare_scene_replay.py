@@ -10,6 +10,7 @@ try:
     import cv2
     import numpy as np
     from tools.visualization import compare_scene_replay as scene
+    from tools.visualization.replay_reality import check_exposure_order
     from tools.visualization.compare_reality import valid_roi
 except ModuleNotFoundError as exc:
     if exc.name not in ('cv2', 'numpy'):
@@ -29,6 +30,21 @@ class SceneReplay(unittest.TestCase):
             for i in range(2):
                 camera = dict(frame=i, timestamp_ns=i+1, width=1280, height=720, focal=600.)
                 (folder/'cameras'/f'{i}.json').write_text(json.dumps(camera))
+
+    def test_timed_gains_require_the_same_camera_order_in_every_frame(self):
+        env = self.dirs[0]/'environment.bin'
+        order = list('abcdef')
+        frames = [dict(cameras=[dict(name=c) for c in order]) for _ in range(2)]
+        env.write_bytes(b'RVENV001')
+        check_exposure_order(env, frames)
+        env.write_bytes(b'RVENV002')
+        with self.assertRaisesRegex(ValueError, 'metrics.json'):
+            check_exposure_order(env, frames)
+        (env.parent/'metrics.json').write_text(json.dumps(dict(order=order)))
+        check_exposure_order(env, frames)
+        frames[-1]['cameras'].reverse()
+        with self.assertRaisesRegex(ValueError, 'Camera order'):
+            check_exposure_order(env, frames)
 
     def test_disjoint_regions_exclude_ego_and_borders(self):
         sites = np.zeros_like(valid_roi, np.int32)

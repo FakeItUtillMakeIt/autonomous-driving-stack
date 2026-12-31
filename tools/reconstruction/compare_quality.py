@@ -103,7 +103,7 @@ def paired(models, views, actor_stride=None, *, static_stride=None):
     return result
 
 
-def luma_ssim(a, b):
+def luma_ssim(a, b, *, spatial=False):
     """11x11 Gaussian SSIM on [0,1] luma, excluding the filter border."""
     def blur(img):
         return cv2.GaussianBlur(img, (11, 11), 1.5)[5:-5, 5:-5]
@@ -112,7 +112,8 @@ def luma_ssim(a, b):
     c1, c2 = .01**2, .03**2
     lum = (2*mx*my+c1)/(mx*mx+my*my+c1)
     structure = (2*(blur(x*y)-mx*my)+c2)/(blur(x*x)+blur(y*y)-mx*mx-my*my+c2)
-    return float((lum*structure).mean())
+    score = lum*structure
+    return score if spatial else float(score.mean())
 
 
 @torch.no_grad()

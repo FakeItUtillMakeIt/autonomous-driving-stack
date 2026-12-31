@@ -119,11 +119,13 @@ class Recording:
         self.geom, self.sh, self.ids = self.geom[rows], self.sh[rows], self.ids[rows]
         return rows, shifts
 
-    def save(self, path, cloud, *, static=False):
+    def save(self, path, cloud, *, static=False, joint=False):
         # Preserve every byte outside the updated primitive rows, including the pose table.
         idx = torch.where(cloud.count > 0)[0]
         rows = idx.cpu().numpy()
-        if not len(rows) or not np.all((self.ids[rows] == 0) == static):
+        if joint and (static or not np.array_equal(self.ids, cloud.ids.cpu().numpy())):
+            raise ValueError('Joint export requires matching Gaussian IDs')
+        if not len(rows) or (not joint and not np.all((self.ids[rows] == 0) == static)):
             raise ValueError('Expected updates only in the selected RVGS layer')
         data = cloud.data[idx].cpu().numpy()
         if not np.isfinite(data).all():
@@ -226,13 +228,13 @@ class Trajectory:
     def at(self, pose, actor, timestamp):
         t = min(max((int(timestamp)-self.start)/self.spacing, 0), self.raw.shape[1]-1)
         i = min(int(t), self.raw.shape[1]-2)
-        a, b = self.raw[actor, i:i+2].tanh().unbind()
+        a, b = self.raw[actor, i:i+2].tanh().unbind(-2)
         delta = a.lerp(b, t-i)
-        center = pose[:3]+.055*delta[:3]
-        dq = normalize(torch.cat((delta.new_ones(1), .012*delta[3:]))[None])
-        quat = compose(pose[None, 3:], dq)[0]
+        center = pose[..., :3]+.055*delta[..., :3]
+        dq = torch.cat((torch.ones_like(delta[..., :1]), .012*delta[..., 3:]), -1)
+        quat = compose(pose[..., 3:].reshape(-1, 4), normalize(dq.reshape(-1, 4))).reshape_as(dq)
         penalty = .002*delta.square().mean()+.004*(a-b).square().mean()
-        return torch.cat((center, quat)), penalty
+        return torch.cat((center, quat), -1), penalty
 
     @torch.no_grad()
     def bake(self, poses, layers):

@@ -12,6 +12,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def check_exposure_order(path, frames):
+    """RVENV002 gains are indexed by manifest slot, not camera name."""
+    with path.open('rb') as stream:
+        if stream.read(8) != b'RVENV002':
+            return
+    report = path.parent/'metrics.json'
+    if not report.is_file():
+        raise ValueError('Timed exposure needs the camera order from the adjacent metrics.json')
+    order = json.loads(report.read_text()).get('order', [])
+    if len(order) != 6 or len(set(order)) != 6 or any(
+            [c['name'] for c in f['cameras']] != order for f in frames):
+        raise ValueError('Camera order differs from the timed exposure calibration')
+
+
 def snapshot_map(source, destination, frame):
     """Snapshot the previous map, including committed WAL pages. Never extend the source."""
     with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True)) as old:
@@ -28,6 +42,8 @@ def main():
     parser.add_argument("scene", nargs="?", type=Path, default=ROOT/"data/replay/fusion/scene-0103")
     parser.add_argument("--version", choices=(10,11,12,13,14,15,20,21,22,23,24,25,30,31,32,33,34,35,40,41,42,43,44,45,50,51,52,53,54,55,56,57,58,59,60), type=int, default=60)
     parser.add_argument("--native", action="store_true", help="Render the entire scene at 1280x720")
+    parser.add_argument("--render-width", type=int, choices=(800, 960, 1120, 1280),
+                        help="Override native RVGS display width (16:9), keeping sensor resolution unchanged")
     parser.add_argument("--fast", action="store_true",
                         help="Use the lightweight renderer. Add --incremental-map to keep map fusion")
     parser.add_argument("--depth518", action="store_true", help="Use the larger depth engine")
@@ -112,6 +128,8 @@ def main():
     frames = json.loads(manifest.read_text())["frames"]
     if not frames or not all(len(f["cameras"])==6 for f in frames):
         raise ValueError("Expected synchronized six-camera frames")
+    if args.environment and args.environment.is_file():
+        check_exposure_order(args.environment, frames)
     if not (scene/"poses.csv").is_file() or not (scene/"pointcloud").is_dir():
         raise ValueError("Missing poses or LiDAR folder")
     if args.out:
@@ -204,6 +222,10 @@ def main():
         v.update(view3d_gaussian_scene=str(args.gaussian_scene.resolve()),
                  view3d_gaussian_background=args.gaussian_background or "distant", view3d_device="cuda",
                  view3d_environment_height=0)
+    if args.render_width is not None:
+        if not (args.native and args.gaussian_scene) or args.hd or args.matched or args.layers:
+            parser.error("--render-width requires native RVGS playback without HD, matched mode or neural layers")
+        v.update(render3d_width=args.render_width, render3d_height=args.render_width*9//16)
     if args.gaussian_refine:
         v["view3d_gaussian_refine"]=True
         if args.gaussian_quality is not None:

@@ -298,14 +298,18 @@ struct History {
 };
 
 __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* depth,
-                          const unsigned* owners,uchar3* dst,float* staticDepth,const unsigned* moving) {
+                          const unsigned* owners,uchar3* dst,float* staticDepth,const unsigned* moving,
+                          const unsigned char* transmittance) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=m.width*m.height) return;
     // Rigid panels were already reprojected in their own local frames.
     if(!moving || !moving[i]) dst[i]=src[i];
-    const float z=depth[i];
-    const bool valid=!owners[i] && z>1 && z<64;
-    staticDepth[i]=valid ? z : 0;
+    // Mark a clear distant ray only in the private history buffer. Its
+    // direction rotates with the camera, without any translational parallax.
+    const bool distant=transmittance && transmittance[i]>230 && depth[i]>1.e20f;
+    const float z=distant ? 1.f : depth[i];
+    const bool valid=!owners[i] && (distant || (z>1 && z<64));
+    staticDepth[i]=valid ? (distant ? -1.f : z) : 0;
     if(!valid || !old.colors) return;
 
     const float x=(i%m.width+.5f-m.width*.5f)/m.focal;
@@ -313,11 +317,11 @@ __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* 
     const auto a=m.axes;
     const auto& p=old.view;
     const auto b=p.axes;
-    const float dx=m.eye[0]-p.eye[0]+z*(a[6]+a[0]*x+a[3]*y);
-    const float dy=m.eye[1]-p.eye[1]+z*(a[7]+a[1]*x+a[4]*y);
-    const float dz=m.eye[2]-p.eye[2]+z*(a[8]+a[2]*x+a[5]*y);
+    const float dx=(distant ? 0.f : m.eye[0]-p.eye[0])+z*(a[6]+a[0]*x+a[3]*y);
+    const float dy=(distant ? 0.f : m.eye[1]-p.eye[1])+z*(a[7]+a[1]*x+a[4]*y);
+    const float dz=(distant ? 0.f : m.eye[2]-p.eye[2])+z*(a[8]+a[2]*x+a[5]*y);
     const float d=dx*b[6]+dy*b[7]+dz*b[8];
-    if(!(d>1)) return;
+    if(!(d>(distant ? .1f : 1.f))) return;
     const float u=(p.width-1)*.5f+p.focal*(dx*b[0]+dy*b[1]+dz*b[2])/d;
     const float v=(p.height-1)*.5f-p.focal*(dx*b[3]+dy*b[4]+dz*b[5])/d;
     if(!(u>=0 && v>=0 && u<p.width-1 && v<p.height-1)) return;
@@ -331,7 +335,7 @@ __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* 
         const int idx=j+(k&1)+(k>>1)*p.width;
         const float dz=fabsf(old.depth[idx]-d);
         const float w=(k&1 ? u-int(u) : 1-(u-int(u)))*(k&2 ? v-int(v) : 1-(v-int(v)));
-        const float support=w*sat(1.5f-dz/(.075f+.022f*d));
+        const float support=distant ? (old.depth[idx]<0 ? w : 0.f) : w*sat(1.5f-dz/(.075f+.022f*d));
         sum=plus(sum,toFloat(old.colors[idx]),support);
         total+=support;
     }
@@ -339,7 +343,8 @@ __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* 
     const auto past=times3(sum,1/total);
     const auto now=toFloat(src[i]);
     const float error=diff(now,past);
-    const float alpha=old.weight*total*sat((60-error)/32)*fminf(1.f,15/fmaxf(error,1.f));
+    const float alpha=old.weight*total*(distant ? sat((32-error)/21) :
+                                      sat((60-error)/32)*fminf(1.f,15/fmaxf(error,1.f)));
     dst[i]=toByte(plus(times3(now,1-alpha),past,alpha));
 }
 
@@ -347,7 +352,7 @@ __global__ void stabilize(MeshView m,History old,const uchar3* src,const float* 
 // The high-frequency component comes from the current camera and Gaussian
 // observations. Keep this pass out of the feedback loop.
 __global__ void recoverDetail(int width,int height,const uchar3* stable,const float* depth,const uchar3* colors,
-                              uchar3* dst,const unsigned* moving) {
+                              uchar3* dst,const unsigned* moving,bool calibrated) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=width*height) return;
     dst[i]=colors[i];
@@ -371,7 +376,7 @@ __global__ void recoverDetail(int width,int height,const uchar3* stable,const fl
         dst[i]=toByte(plus(toFloat(colors[i]),delta,1/total));
         return;
     }
-    if(depth[i]<=0) return;
+    if(depth[i]==0) return;
     const int x=i%width,y=i/width;
     const auto now=toFloat(colors[i]);
     float3 delta{};
@@ -379,11 +384,17 @@ __global__ void recoverDetail(int width,int height,const uchar3* stable,const fl
     for(int v=-3;v<=3;++v) for(int u=-3;u<=3;++u) {
         if(x+u<0 || x+u>=width || y+v<0 || y+v>=height) continue;
         const int j=i+u+v*width;
-        const float w=sat(1.5f-fabsf(depth[j]-depth[i])/(.08f+.025f*depth[i]));
+        const float w=depth[i]<0 ? float(depth[j]<0) :
+                      sat(1.5f-fabsf(depth[j]-depth[i])/(.08f+.025f*depth[i]));
         delta=plus(delta,plus(toFloat(stable[j]),toFloat(colors[j]),-1),w);
         total+=w;
     }
-    dst[i]=toByte(plus(now,delta,1/total));
+    const auto corrected=plus(now,delta,1/total);
+    // Restore current detail at edges. In flat areas keep more of the
+    // aligned result to suppress per-frame color fluctuations.
+    const auto history=toFloat(stable[i]);
+    const float blend=calibrated ? (depth[i]<0 ? .20f : .06f)*sat(1.f-diff(corrected,history)/16.f) : 0.f;
+    dst[i]=toByte(plus(times3(corrected,1-blend),history,blend));
 }
 
 // Bounded, depth-aware detail recovery before the ego and UI passes.

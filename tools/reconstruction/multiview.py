@@ -11,13 +11,13 @@ import torch.nn.functional as F
 from scipy.spatial import cKDTree
 
 if __package__:
-    from .dataset import observations
+    from .dataset import corridor, observations
     from .quality import unpack
     from .refine_actors import Recording
     from .scene import gpu, render, export_ply
     from .refine_static import frustum, gradient_loss
 else:
-    from dataset import observations
+    from dataset import corridor, observations
     from quality import unpack
     from refine_actors import Recording
     from scene import gpu, render, export_ply
@@ -144,8 +144,10 @@ def reconstruct(items, static, interval):
     return np.vstack(output) if output else np.empty((0, 8), 'f')
 
 
-def fuse(rows, existing, budget):
+def fuse(rows, existing, budget, *, allow_empty=False):
     if len(rows) < 12:
+        if allow_empty:
+            return rows[:0]
         raise ValueError('Too few consistent depth estimates')
     # Thin redundant oblique observations before limiting the global budget.
     cells = np.floor(rows[:, :3]/.19).astype(np.int32)
@@ -163,16 +165,20 @@ def fuse(rows, existing, budget):
         score = np.log(np.random.default_rng(42).uniform(1.e-8, 1., len(rows)))/weight
         rows = rows[np.argpartition(score, -budget)[-budget:]]
     if len(rows) < 12:
+        if allow_empty:
+            return rows[:0]
         raise ValueError('No supported geometry outside the existing model')
     return rows
 
 
-def extract(scene, model, out, stride, interval, budget):
+def extract(scene, model, out, stride, interval, budget, *, registration=None):
     frames = json.loads((scene/'cameras.json').read_text())['frames']
     if [f['lidar_timestamp']*1000 for f in frames] != model.times.tolist():
         raise ValueError('Mismatched recording')
     model.check_holdout(stride)
-    _, train, test = observations(scene, 4, len(frames), stride, exclude_repeats=True, align_masks=True)
+    offsets = -model.poses[:, 0, 2] if model.aligned else None
+    _, train, test = observations(scene, 4, len(frames), stride, exclude_repeats=True, align_masks=True,
+                                  height_offsets=offsets, registration=registration)
     # Group by camera name even when a repeated exposure is excluded from the split.
     held = {(c['name'], c['timestamp']) for f in frames[stride-1::stride] for c in f['cameras']}
     names = [c['name'] for f in frames for c in f['cameras'] if (c['name'], c['timestamp']) not in held]
@@ -185,7 +191,15 @@ def extract(scene, model, out, stride, interval, budget):
         rows = reconstruct([item for key, item in zip(names, train) if key == name], static, interval)
         print(name, len(rows), flush=True)
         estimates.append(rows)
-    seeds = fuse(np.vstack(estimates), model.geom[:cloud.offset, :3], budget)
+    rows = np.vstack(estimates)
+    if model.aligned:
+        # Additional stereo geometry needs two corroborating keyframes. Keep
+        # ambiguous roofline matches out of the vehicle's swept corridor.
+        route = np.loadtxt(scene/'poses.csv')[:, 1:].reshape(-1, 3, 4)[:, :, 3].copy()
+        route[:, 2] += offsets
+        distance, above = corridor(rows, route)
+        rows = rows[(rows[:, 7] >= 2) & ((distance > 5.5) | (above > 9))]
+    seeds = fuse(rows, model.geom[:cloud.offset, :3], budget, allow_empty=model.aligned)
     np.save(out/'stereo.npy', seeds)
     return train, seeds, dict(train_views=len(train), evaluation_views=len(test),
                               consistent=sum(map(len, estimates)), added=len(seeds))

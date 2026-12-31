@@ -6,12 +6,12 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 if __package__:
-    from .align_static import corridor
+    from .dataset import corridor
     from .quality import unpack
     from .refine_static import gradient_loss
     from .scene import gpu, render
 else:
-    from align_static import corridor
+    from dataset import corridor
     from quality import unpack
     from refine_static import gradient_loss
     from scene import gpu, render

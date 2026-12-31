@@ -1,12 +1,35 @@
 #pragma once
 #include "scene.h"
 #include <algorithm>
+#include <array>
 #include <deque>
+#include <limits>
 
 namespace lidar_core::nodes::view {
 
 using History = std::deque<std::shared_ptr<const Scene>>;
 using RenderClock = std::chrono::steady_clock;
+
+// Fixed memory even during interactive driving. Upper edges are in tenths of
+// a millisecond. The overflow bucket indicates a P95 above 200 ms.
+struct FrameTimes {
+    std::array<uint64_t,2002> buckets{};
+    uint64_t samples=0;
+    void observe(RenderClock::duration elapsed) {
+        using Tick=std::chrono::duration<int64_t,std::ratio<1,10000>>;
+        const auto i=std::chrono::ceil<Tick>(elapsed).count();
+        ++buckets[std::clamp<int64_t>(i,0,buckets.size()-1)];
+        ++samples;
+    }
+    double p95ms() const {
+        uint64_t target=samples-samples/20;
+        for (size_t i=0;i+1<buckets.size();++i) {
+            if (buckets[i]>=target) return i*.1;
+            target-=buckets[i];
+        }
+        return std::numeric_limits<double>::infinity();
+    }
+};
 
 // Geometry stays in world coordinates. Copy only the snapshot handles and
 // interpolate the camera anchor and vehicle, never the map or its depth grid.

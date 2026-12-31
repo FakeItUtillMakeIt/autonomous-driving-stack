@@ -16,10 +16,16 @@ try:
 
     from tools.reconstruction.articulation import interpolate, joint_transforms, limbs, skin
     from tools.reconstruction.environment import directions, fit
+    from tools.reconstruction import exposure, registration
+    from tools.reconstruction.harmonize import regularize
+    from tools.reconstruction.joint import adapt, objective, refine_table
+    from tools.reconstruction.static_detail import Detail, elevated
+    from tools.reconstruction.joint_views import Environment, H, STEP, W, ray_grid
+    from tools.reconstruction.compare_joint import Scores
     from tools.reconstruction.compare_quality import luma_ssim, paired
-    from tools.reconstruction.dataset import observations
+    from tools.reconstruction.dataset import camera_matrices, corridor, load_registration, observations
     from tools.reconstruction.export_native import export
-    from tools.reconstruction.multiview import (add_layer, camera_rays, consistent, neighbors,
+    from tools.reconstruction.multiview import (add_layer, camera_rays, consistent, fuse, neighbors,
                                                  select_depth, sweep)
     from tools.reconstruction.quality import Capture, Cloud, corrected, visible
     from tools.reconstruction.refine_actors import Recording, Trajectory
@@ -46,6 +52,262 @@ except ModuleNotFoundError as error:
 
 
 class Quality(unittest.TestCase):
+    def test_registration_pixel_jacobian_and_robust_fit(self):
+        rng = np.random.default_rng(7)
+        points = rng.uniform([-3, -2, 6], [3, 2, 20], (180, 3))
+        k = np.array([[600., 0., 400.], [0., 600., 225.], [0., 0., 1.]])
+        intrinsics = np.repeat(k[None], len(points), axis=0)
+        uv, jac = registration.linearize(points, intrinsics)
+        for direction in np.eye(6):
+            shift = direction*1.e-7
+            p = registration.Rotation.from_rotvec(shift[3:]).apply(points)+shift[:3]
+            actual, _ = registration.linearize(p, intrinsics)
+            np.testing.assert_allclose((actual-uv)*1.e7, jac @ direction, atol=5.e-5)
+        target = uv+jac @ np.array([.01, 0., 0., 0., .002, 0.])
+        target[:8] += 8
+        obs = np.column_stack((np.zeros((len(points), 2)), points, target))
+        rows = np.vstack([obs, obs+np.array([12, 0, 0, 0, 0, 0, 0])])
+        correction, _ = registration.fit_lens(rows, np.arange(3)*100000,
+                                               np.repeat(k[None], 3, axis=0), np.zeros((3, 6)))
+        predicted = jac @ correction[1]
+        self.assertLess(np.median(np.linalg.norm(target-uv-predicted, axis=1)), .25)
+        self.assertLessEqual(np.linalg.norm(correction[:, 3:], axis=1).max(), .006001)
+
+    def test_registration_time_derivative_ignores_capture_gaps(self):
+        frames = [dict(cameras=[dict(timestamp=t, projection=np.eye(3, 4).flatten())]*6)
+                  for t in (0, 100000, 900000)]
+        poses = np.tile(np.eye(4), (3, 1, 1))
+        poses[:, 0, 3] = [0., 1., 5.]
+        _, _, motion = registration.clocks(frames, poses)
+        np.testing.assert_allclose(motion[:, 0, 0], [-10., -10., 0.])
+        frames[-1] = frames[1]
+        with self.assertRaises(ValueError):
+            registration.clocks(frames, poses)
+
+    def test_registration_requires_matching_exposures_and_bounded_camera_local_delta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scene = Path(tmp)
+            order = list('abcdef')
+            cameras = [dict(name=name, timestamp=1, projection=np.eye(3, 4).flatten().tolist())
+                       for name in order]
+            frame = dict(cameras=cameras, lidar_timestamp=2)
+            (scene/'cameras.json').write_text(json.dumps(dict(scene='one', frames=[frame])))
+            np.savetxt(scene/'poses.csv', [np.r_[0, np.eye(3, 4).flatten()]])
+            model = SimpleNamespace(aligned=True, poses=np.zeros((1, 1, 7)))
+            delta = np.zeros((6, 6))
+            delta[2, 1] = .02
+            data = dict(version=1, scene='one', order=order, holdout=10, lidar_us=[2], exposure_us=[1]*6,
+                        projection=[c['projection'] for c in cameras], poses=[np.eye(3, 4).tolist()],
+                        static_z=[0.], camera_delta=delta.tolist())
+            path = scene/'registration.json'
+            path.write_text(json.dumps(data))
+            corrections = load_registration(path, scene, model, 10)
+            _, view = camera_matrices(cameras[2], np.eye(4), .5, corrections)
+            self.assertAlmostEqual(view[1, 3], .02)
+            for bad in (dict(holdout=5), dict(exposure_us=[2]*6), dict(static_z=[.1]),
+                        dict(camera_delta=(delta*4).tolist()), dict(camera_delta=(delta*np.nan).tolist())):
+                path.write_text(json.dumps(dict(data, **bad)))
+                with self.assertRaises(ValueError):
+                    load_registration(path, scene, model, 10)
+
+    def test_exposure_matches_static_depth_checked_unsaturated_patches(self):
+        def camera(value, z=5, layer=0):
+            return SimpleNamespace(camera='CAM_FRONT', k=np.eye(3), view=np.eye(4),
+                                   depth=np.full((16, 16), z, 'f'), layer=np.full((16, 16), layer, 'u1'),
+                                   rgb=np.full((16, 16, 3), value, 'u1'))
+
+        source = exposure.patches(camera(80))
+        dest = camera(100)
+        ratio, count = exposure.match(source, exposure.patches(dest), dest)
+        np.testing.assert_allclose(ratio, np.log(1.25), atol=1.e-6)
+        self.assertEqual(count, 256)
+        for dest in (camera(100, z=4), camera(100, layer=1), camera(255)):
+            self.assertIsNone(exposure.match(source, exposure.patches(dest), dest))
+
+    def test_exposure_interpolates_held_frames_but_respects_gaps(self):
+        times = [0, 100000000, 200000000, 900000000]
+        pairs = [(i, i+1, np.array([.25, -.4, .1]), 100) for i in (0, 12)]
+        gains = exposure.solve(times, pairs)
+        self.assertLess(exposure.agreement(pairs, gains)['mean_abs_log_rgb'], .1)
+        self.assertGreater(gains[1, 0, 0], 1.05)
+        self.assertLess(gains[1, 0, 1], .95)
+        np.testing.assert_allclose(gains[3], 1.)
+        np.testing.assert_allclose(gains[:, 2:], 1.)
+        self.assertLessEqual(np.abs(np.log(gains)).max(), .140001)
+        with self.assertRaises(ValueError):
+            exposure.solve([1, 1], [])
+
+    def test_distant_temporal_prior_ignores_changed_or_unobserved_directions(self):
+        rgb = torch.full((2, 3, 4, 6), .25)
+        rgb[1] += .05
+        confidence = torch.ones_like(rgb[:, :1])
+        self.assertGreater(regularize(rgb, confidence, rgb), 0)
+        self.assertEqual(regularize(rgb, confidence*0, rgb), 0)
+        rgb[1] += .3
+        self.assertAlmostEqual(regularize(rgb, confidence, rgb).item(), 0.)
+
+    def test_joint_sky_supervises_uncovered_pixels_and_respects_occlusion(self):
+        z = torch.zeros(20, 30)
+        rgb = torch.zeros(20, 30, 3)
+        sky = torch.full_like(rgb, .3, requires_grad=True)
+        alpha = torch.zeros_like(z)
+        alpha[:, :10] = 1.
+        loss = objective(rgb, alpha, z, sky, torch.full_like(rgb, .7), z, z)
+        loss.backward()
+        self.assertEqual(sky.grad[:, :10].abs().max(), 0)
+        self.assertLess(sky.grad[:, 10:].sum(), 0)
+        self.assertTrue(torch.isfinite(sky.grad).all())
+
+    def test_joint_environment_wrap_clock_confidence_and_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'env.bin'
+            (path.parent/'metrics.json').write_text('{"holdout": 10}')
+            times = np.arange(STEP+1, dtype='<u8')
+            body = np.zeros((3, H, W, 4), dtype='u1')
+            body[0, :, 0, 2] = 255
+            body[1, :, -1, 0] = 255
+            body[..., 3] = 153
+            path.write_bytes(struct.pack('<8s4I', b'RVENV001', len(times), W, H, STEP)+
+                             times.tobytes()+np.ones(18, '<f4').tobytes()+body.tobytes())
+            env = Environment(path, times, 10, device='cpu')
+            grid = torch.tensor([[[[-W/(W+2), 0.], [W/(W+2), 0.]]]])
+            sample = env.sample(STEP//2, grid)
+            torch.testing.assert_close(sample[0, 0], torch.tensor([.15, 0., .15]), atol=2.e-5, rtol=0.)
+            torch.testing.assert_close(sample[0, 0], sample[0, 1], atol=2.e-5, rtol=0.)
+            sample.sum().backward()
+            self.assertGreater(env.colors[1].grad.abs().sum(), 0)
+            self.assertIsNone(env.colors[2].grad)
+            env.save(path.parent/'out.bin')
+            self.assertEqual(path.read_bytes(), (path.parent/'out.bin').read_bytes())
+            timed = path.parent/'timed.bin'
+            env.gains = np.ones((len(times), 6, 3), '<f4')
+            env.gains[-1, 5] = [.9, 1., 1.1]
+            env.save(timed)
+            self.assertEqual(timed.read_bytes()[:8], b'RVENV002')
+            np.testing.assert_array_equal(Environment(timed, times, 10, device='cpu').gains, env.gains)
+            with timed.open('r+b') as stream:
+                stream.seek(24+8*len(times))
+                stream.write(struct.pack('<f', float('nan')))
+            with self.assertRaisesRegex(ValueError, 'camera gains'):
+                Environment(timed, times, 10, device='cpu')
+            timed.write_bytes(timed.read_bytes()[:-1])
+            with self.assertRaisesRegex(ValueError, 'dimensions'):
+                Environment(timed, times, 10, device='cpu')
+            for clock, stride in ((times+1, 10), (times, 5)):
+                with self.assertRaises(ValueError):
+                    Environment(path, clock, stride, device='cpu')
+            k = torch.tensor([[1., 0., .5], [0., 1., .5], [0., 0., 1.]])
+            view = torch.eye(4)[[1, 2, 0, 3]]
+            torch.testing.assert_close(ray_grid(k, view, 1, 1).flatten(), torch.tensor([0., -.68]))
+
+    def test_batched_trajectory_matches_individual_and_protects_background(self):
+        tr = Trajectory([0, 500000000], 4, device='cpu')
+        with torch.no_grad():
+            tr.raw.uniform_(-.4, .4)
+        table = torch.zeros(4, 7)
+        table[:, 3] = 1
+        table[0, 2] = -.15
+        corrected_table, penalty = refine_table(tr, table, torch.tensor([1, 3]), 123456)
+        torch.testing.assert_close(corrected_table[[0, 2]], table[[0, 2]])
+        for i in (1, 3):
+            expected, _ = tr.at(table[i], i, 123456000)
+            torch.testing.assert_close(corrected_table[i], expected)
+        (corrected_table.sum()+penalty).backward()
+        self.assertEqual(tr.raw.grad[[0, 2]].abs().sum(), 0)
+        self.assertGreater(tr.raw.grad[[1, 3]].abs().sum(), 0)
+
+    @patch('tools.reconstruction.quality.gpu', lambda a: torch.as_tensor(a, dtype=torch.float32))
+    def test_joint_split_reallocates_static_only_and_keeps_moments(self):
+        model = Recording.__new__(Recording)
+        model.ids = np.array([0]*80+[1, 2])
+        model.geom = model.sh = np.arange(82)
+        data = torch.zeros(82, 23)
+        data[:, 3] = 1
+        data[:, 7:10] = np.log(.1)
+        data[5, 10] = -9
+        cloud = Cloud(data, torch.zeros(82, 6), torch.tensor(model.ids))
+        cloud.count[:] = 8
+        cloud.first[:, 0] = torch.arange(82)
+        cloud.importance[[1, 2, 81]] = torch.tensor([1., 3., 4.])
+        result = adapt(model, cloud, torch.zeros_like(cloud.count), 80)
+        self.assertEqual(result, dict(pruned=1, split=1, static=80))
+        self.assertEqual(model.geom[-2:].tolist(), [80, 81])
+        self.assertNotIn(5, model.geom)
+        self.assertEqual(list(model.geom).count(2), 2)
+        np.testing.assert_array_equal(cloud.first[:, 0].numpy(), model.geom)
+        self.assertEqual(cloud.importance.sum(), 0)
+
+    def test_detail_observes_only_visible_static_projections(self):
+        detail = Detail(SimpleNamespace(offset=5, count=torch.zeros(6)))
+        xyz = torch.tensor([[5., 5., 5.], [10., 10., 10.], [-1., 0., 5.],
+                            [15., 15., 5.], [20., 20., 5.], [5., 5., 5.]])
+        z = torch.full((8, 8), 5.)
+        alpha = torch.ones_like(z)
+        alpha[3, 3] = .1
+        mask = torch.ones_like(z, dtype=torch.bool)
+        mask[4, 4] = False
+        detail.observe(torch.arange(6), xyz, torch.eye(3, 4), z*.02, z, alpha, mask)
+        torch.testing.assert_close(detail.support, torch.tensor([1., 0., 0., 0., 0.]))
+        self.assertAlmostEqual(detail.error.sum().item(), .1)
+
+    def test_detail_height_mask_uses_aligned_route_and_never_enables_actors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pose = np.eye(4)[:3].reshape(-1)
+            np.savetxt(Path(tmp)/'poses.csv', np.array([np.r_[0, pose], np.r_[1, pose]]))
+            model = SimpleNamespace(ids=np.array([0, 0, 1]), poses=np.zeros((2, 2, 7)),
+                                    geom=np.array([[0., 0., 1.], [0., 0., 2.], [0., 0., 3.]]))
+            model.poses[:, 0, 2] = -1.
+            np.testing.assert_array_equal(elevated(Path(tmp), model, 2, .7), [False, True, False])
+            with self.assertRaisesRegex(ValueError, 'No static'):
+                elevated(Path(tmp), model, 2, 2.)
+
+    @patch('tools.reconstruction.quality.gpu', lambda a: torch.as_tensor(a, dtype=torch.float32))
+    def test_detail_splits_repeated_errors_within_budget_and_keeps_actors(self):
+        model = Recording.__new__(Recording)
+        model.ids = np.array([0]*5+[2])
+        model.geom = model.sh = np.arange(6)
+        data = torch.zeros(6, 23)
+        data[:, 3] = 1
+        data[:, 7:10] = np.log(.1)
+        cloud = Cloud(data, torch.zeros(6, 6), torch.tensor(model.ids))
+        cloud.count[:5] = 10
+        detail = Detail(cloud)
+        detail.support[:] = torch.tensor([1, 5, 5, 5, 6])
+        detail.error[:] = torch.tensor([.3, .2, .6, .01, .4])
+        event = detail.split(model, cloud, 1)
+        self.assertEqual(event['eligible'], 3)
+        self.assertEqual(event['split'], 1)
+        self.assertFalse(detail.collect)
+        np.testing.assert_array_equal(model.geom, [0, 1, 2, 3, 4, 2, 5])
+        self.assertEqual(cloud.offset, 6)
+        self.assertEqual(cloud.count[-1], 0)
+        self.assertEqual(cloud.ids[-1], 2)
+
+    def test_detail_does_not_fit_dynamic_pixels_into_the_background(self):
+        detail = Detail(SimpleNamespace(offset=1, count=torch.zeros(1)), collect=False)
+        rgb = torch.full((32, 32, 3), .4, requires_grad=True)
+        layer = torch.zeros((32, 32))
+        layer[16, 16] = 1
+        loss = detail.loss(rgb, layer, layer, torch.zeros_like(rgb), layer, layer,
+                           SimpleNamespace(camera='CAM_FRONT'), None, None, None)
+        loss.backward()
+        self.assertEqual(rgb.grad[16, 16].abs().sum(), 0)
+        self.assertGreater(rgb.grad[2, 2].abs().sum(), 0)
+
+    def test_joint_metrics_include_holes_and_report_missing_vehicle_support(self):
+        depth = np.zeros((20, 20), 'f')
+        rgb = np.zeros((20, 20, 3), 'f')
+        item = SimpleNamespace(rgb=np.full_like(rgb, 255), depth=depth, layer=depth)
+        scores = Scores()
+        scores.add(item, rgb, depth, depth, rgb+1)
+        report = scores.report()
+        self.assertEqual(report['raw_psnr_db'], 0)
+        self.assertAlmostEqual(report['full']['luma_ssim'], 1)
+        self.assertIsNone(report['vehicle_hits']['psnr_db'])
+        self.assertEqual(report['upper']['pixels'], 200)
+        self.assertEqual(report['lower']['pixels'], 200)
+        self.assertIsNone(report['far_static_hits']['psnr_db'])
+
     def test_height_graph_uses_overlap_and_interpolates_missing_scans(self):
         y, x = np.mgrid[-3:3:.30, 4:9:.30]
         cells = np.column_stack((x.ravel(), y.ravel(), np.full(x.size, -1.8)))
@@ -98,6 +360,16 @@ class Quality(unittest.TestCase):
             model.save(target, cloud, static=True)
             saved = Recording(target, allow_aligned=True)
             np.testing.assert_array_equal(saved.poses, poses)
+            cloud.count[1] = 1
+            cloud.data[:, 0] = torch.tensor([2., 3.])
+            joint = path.with_name('joint.rvgs')
+            self.assertEqual(model.save(joint, cloud, joint=True), 2)
+            saved = Recording(joint, allow_aligned=True)
+            np.testing.assert_array_equal(saved.geom[:, 0], [2., 3.])
+            np.testing.assert_array_equal(saved.poses, poses)
+            cloud.ids[1] = 0
+            with self.assertRaises(ValueError):
+                model.save(path.with_name('wrong.rvgs'), cloud, joint=True)
             for i, col in ((0, 2), (1, 0), (1, 1), (1, 4)):
                 broken = poses.copy()
                 broken[i, 0, col] = .25
@@ -391,6 +663,18 @@ class Quality(unittest.TestCase):
                   for times in [(1, 1), (1, 2), (3, 2)]]
         self.assertEqual(training_paths(Path('.'), frames, 2), [Path('b1'), Path('a3')])
 
+    def test_optional_stereo_respects_route_height_and_can_leave_dense_map_unchanged(self):
+        route = np.array([[0., 0., 1.], [0., 5., 2.]])
+        rows = np.zeros((12, 8), 'f')
+        rows[:2, :3] = [[2., 0., 3.], [6., 5., 3.]]
+        distance, height = corridor(rows[:2], route)
+        np.testing.assert_allclose(distance, [2., 6.])
+        np.testing.assert_allclose(height, [2., 1.])
+        for batch in (rows[:0], rows):
+            self.assertEqual(fuse(batch, rows[:, :3], 12, allow_empty=True).shape, (0, 8))
+            with self.assertRaises(ValueError):
+                fuse(batch, rows[:, :3], 12)
+
     def test_stereo_baselines_and_independent_depth_agreement(self):
         eyes = np.zeros((8, 3))
         eyes[:, 0] = [-5, -2.6, -1, 0, .1, .95, 2.62, 5]
@@ -589,8 +873,13 @@ class Quality(unittest.TestCase):
             (scene/'offline_boxes.json').write_text('[[], []]')
             np.savetxt(scene/'poses.csv', poses)
             with patch('tools.reconstruction.dataset.cv2.imread', return_value=np.zeros((225, 400, 3), np.uint8)):
-                samples, train, held = observations(scene, 4, 2, 2, exclude_repeats=True)
+                correction = np.eye(4)
+                correction[0, 3] = .02
+                table = {(str(k), 0): correction for k in range(1, 6)}
+                samples, train, held = observations(scene, 4, 2, 2, exclude_repeats=True, registration=table)
             self.assertEqual((len(samples), len(train), len(held)), (5, 5, 6))
+            self.assertAlmostEqual(train[0][1][0, 3], .02)
+            self.assertAlmostEqual(held[0][1][0, 3], 0.)
 
     def test_static_plane_rejects_lines_and_distant_surfaces(self):
         xy = np.mgrid[-3:4, -3:4].reshape(2, -1).T*.08

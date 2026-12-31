@@ -403,7 +403,8 @@ class Renderer final : public NativeScene {
     }
 
     Buffer<uchar4> roadTexels,environment;
-    float gains[6][3]{};
+    std::vector<float> gains;
+    bool timedGains=false;
     unsigned envWidth=0,envHeight=0,envStep=0;
 
     void loadEnvironment(const std::string& path) {
@@ -416,17 +417,20 @@ class Renderer final : public NativeScene {
         file.read(magic,8);
         file.read(reinterpret_cast<char*>(dims),sizeof(dims));
         envWidth=dims[1]; envHeight=dims[2]; envStep=dims[3];
-        if(std::memcmp(magic,"RVENV001",8) || dims[0]!=times.size() || !envStep ||
+        timedGains=std::memcmp(magic,"RVENV002",8)==0;
+        if((!timedGains && std::memcmp(magic,"RVENV001",8)) || dims[0]!=times.size() || !envStep ||
            !envWidth || !envHeight || envWidth>4096 || envHeight>2048)
             throw std::runtime_error("Invalid RVGS environment dimensions");
         const size_t cells=((times.size()-1)/envStep+2)*envWidth*envHeight;
-        if(cells>64000000 || size!=24+8*times.size()+sizeof(gains)+cells*4)
+        const size_t values=18*(timedGains ? times.size() : 1);
+        if(cells>64000000 || size!=24+8*times.size()+values*sizeof(float)+cells*4)
             throw std::runtime_error("Invalid RVGS environment size");
         std::vector<uint64_t> clock(times.size());
         file.read(reinterpret_cast<char*>(clock.data()),clock.size()*8);
         if(clock!=times) throw std::runtime_error("Environment capture mismatch");
-        file.read(reinterpret_cast<char*>(gains),sizeof(gains));
-        for(auto& gain:gains) for(float v:gain)
+        gains.resize(values);
+        file.read(reinterpret_cast<char*>(gains.data()),values*sizeof(float));
+        for(float v:gains)
             if(!(v>=.5f && v<=2)) throw std::runtime_error("Invalid exposure gain");
         environment.read(file,cells);
     }
@@ -436,6 +440,8 @@ class Renderer final : public NativeScene {
     cudaStream_t stream=nullptr;
     std::mutex lock;
 public:
+    bool hasTimedExposure() const override { return timedGains; }
+
     Renderer(const std::string& path,const NativeOptions& options) {
         history.enabled=options.texture_history;
         std::ifstream file(path,std::ios::binary|std::ios::ate);
@@ -607,7 +613,12 @@ public:
             for(int k=0;k<ref.cameras;++k) {
                 auto& c=views.cameras[k];
                 c=ref.views[k];
-                if(environment.ptr) for(int j=0;j<3;++j) c.color_gain[j]=gains[k][2-j];
+                if(environment.ptr) {
+                    // Timed RGB gains already include relative brightness calibration.
+                    if(timedGains) c.gain=1.f;
+                    const size_t offset=(timedGains ? frame*18 : 0)+3*k;
+                    for(int j=0;j<3;++j) c.color_gain[j]=gains[offset+2-j];
+                }
                 if(!c.bgr || !c.grid) throw std::runtime_error("Missing RGB-D camera");
                 auto* grid=grids.ptr+history.active*batch+k*cells;
                 auto* image=images.ptr+(history.active*batch+k*cells)*16;
@@ -763,7 +774,7 @@ public:
                previousSource==refinement->pose_source && previousFrame<=frame && frame-previousFrame<=1 &&
                stamp-times[previousFrame]<=250000000 && p.width==m.width && p.height==m.height &&
                distance2<9 && forward>.95f && right>.95f && fabsf(p.focal-m.focal)<.15f*m.focal) {
-                old={p,stable[previous].ptr,staticDepth[previous].ptr,frame==previousFrame ? .28f : .70f};
+                old={p,stable[previous].ptr,staticDepth[previous].ptr,frame==previousFrame ? .28f : (timedGains ? .78f : .70f)};
             }
         }
         PanelHistory panel{};
@@ -797,11 +808,12 @@ public:
         }
         if(current>=0) {
             stabilize<<<(n+255)/256,256,0,stream>>>(mapView,old,pixels.ptr,depth.ptr,owners.ptr,
-                stable[current].ptr,staticDepth[current].ptr,panel.last ? panel.hits : nullptr);
+                stable[current].ptr,staticDepth[current].ptr,panel.last ? panel.hits : nullptr,
+                timedGains ? residual.ptr : nullptr);
             restored.reserve(n);
             if(old.colors) {
                 recoverDetail<<<(n+255)/256,256,0,stream>>>(m.width,m.height,stable[current].ptr,
-                    staticDepth[current].ptr,pixels.ptr,restored.ptr,panel.hits);
+                    staticDepth[current].ptr,pixels.ptr,restored.ptr,panel.hits,timedGains);
                 color=restored.ptr;
             }
         }

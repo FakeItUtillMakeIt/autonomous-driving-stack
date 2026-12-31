@@ -204,15 +204,17 @@ def main():
         parser.error('Expected 1..24 views and a holdout interval >=2')
     start = time.perf_counter()
     cv2.setNumThreads(1)
-    model = Recording(args.model)
+    model = Recording(args.model, allow_aligned=True)
     if model.layers is None:
-        parser.error('Expected an RVGS0002 scene')
+        parser.error('Expected a layered RVGS v2 or v3 scene')
     model.check_holdout(args.holdout)
     train, _ = observations(args.scene, model, args.holdout, layered=True, with_context=True)
     args.out.mkdir(parents=True, exist_ok=False)
     cleared = 0
     if args.clear_ego:
         route = np.loadtxt(args.scene/'poses.csv', ndmin=2)[:, [4, 8, 12]]
+        if model.aligned:
+            route[:, 2] -= model.poses[:, 0, 2]
         cleared = clear_ego(model, route, args.out/'display.rvgs')
     cloud = model.cloud()
     if args.clear_ego:

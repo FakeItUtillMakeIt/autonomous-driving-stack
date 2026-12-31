@@ -5,6 +5,7 @@ import json
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation
 
 if __package__:
     from .layers import exposure_pose, object_table, quaternion_poses
@@ -16,7 +17,45 @@ def transform(x, mat):
     return x @ mat[:3, :3].T + mat[:3, 3]
 
 
-def camera_matrices(camera, pose, scale):
+def corridor(xyz, route):
+    """Horizontal distance and height relative to the nearest route sample."""
+    d, i = cKDTree(route[:, :2]).query(xyz[:, :2], workers=4)
+    return d, xyz[:, 2]-route[i, 2]
+
+
+def load_registration(path, scene, model, stride):
+    """Validate the source recording before using offline corrections, keyed by exposure."""
+    if path is None:
+        return None
+    capture = json.loads((scene/'cameras.json').read_text())
+    frames = capture['frames']
+    data = json.loads(path.read_text())
+    cameras = [c for f in frames for c in f['cameras']]
+    poses = np.loadtxt(scene/'poses.csv', ndmin=2)[:, 1:].reshape(-1, 3, 4)
+    if (data['version'] != 1 or not model.aligned or data['scene'] != capture['scene']
+            or data['holdout'] != stride or len(cameras) != 6*len(frames)
+            or any([c['name'] for c in f['cameras']] != data['order'] for f in frames)
+            or data['lidar_us'] != [f['lidar_timestamp'] for f in frames]
+            or data['exposure_us'] != [c['timestamp'] for c in cameras]
+            or data['projection'] != [c['projection'] for c in cameras]
+            or not np.array_equal(data['poses'], poses)
+            or not np.array_equal(data['static_z'], model.poses[:, 0, 2])):
+        raise ValueError('Registration differs from scene, clock, calibration, map or holdout')
+    delta = np.asarray(data['camera_delta'], dtype=float)
+    if (delta.shape != (len(cameras), 6) or not np.isfinite(delta).all()
+            or np.any(np.linalg.norm(delta[:, :3], axis=1) > .050001)
+            or np.any(np.linalg.norm(delta[:, 3:], axis=1) > .006001)):
+        raise ValueError('Invalid camera pose correction')
+    matrices = np.tile(np.eye(4), (len(delta), 1, 1))
+    matrices[:, :3, :3] = Rotation.from_rotvec(delta[:, 3:]).as_matrix()
+    matrices[:, :3, 3] = delta[:, :3]
+    result = {(c['name'], c['timestamp']): m for c, m in zip(cameras, matrices)}
+    if len(result) != len(cameras):
+        raise ValueError('Ambiguous exposure identifiers')
+    return result
+
+
+def camera_matrices(camera, pose, scale, registration=None):
     # P already compensates for motion between each exposure and the scan.
     p = np.array(camera['projection']).reshape(3, 4) @ np.linalg.inv(pose)
     k, r, center = cv2.decomposeProjectionMatrix(p)[:3]
@@ -24,6 +63,8 @@ def camera_matrices(camera, pose, scale):
     view = np.eye(4)
     view[:3, :3] = r
     view[:3, 3] = -r @ (center[:3, 0]/center[3, 0])
+    if registration is not None:
+        view = registration[camera['name'], camera['timestamp']] @ view
     # gsplat pixel centres are half-integer.
     k[:2, 2] += .5
     k[:2] *= scale
@@ -70,7 +111,7 @@ def static_scan(world, boxes):
 
 
 def observations(scene, scale, limit, stride, held_only=False, actors_only=False, *, exclude_repeats=False,
-                 align_masks=False, height_offsets=None):
+                 align_masks=False, height_offsets=None, registration=None):
     if actors_only and not held_only:
         raise ValueError("Actor masks are for held-out evaluation only")
     frames = json.loads((scene/'cameras.json').read_text())['frames'][:limit]
@@ -109,7 +150,7 @@ def observations(scene, scale, limit, stride, held_only=False, actors_only=False
         for cam in frame['cameras']:
             if not held and excluded and (cam['name'], cam['timestamp']) in excluded:
                 continue
-            k, view = camera_matrices(cam, pose, 1/scale)
+            k, view = camera_matrices(cam, pose, 1/scale, None if held else registration)
             image = cv2.imread(str(scene/cam['image']), flags[scale])
             if image is None or image.shape[:2] != (height, width):
                 raise ValueError(cam['image'])

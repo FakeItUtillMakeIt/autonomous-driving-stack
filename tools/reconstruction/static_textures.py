@@ -14,7 +14,7 @@ from scipy.spatial import cKDTree
 if __package__:
     from . import facade_texture
     from .ground_texture import bake, subdivisions
-    from .dataset import observations
+    from .dataset import load_registration, observations
     from .quality import unpack
     from .refine_actors import Recording
     from .refine_geometry import groups
@@ -24,7 +24,7 @@ if __package__:
 else:
     import facade_texture
     from ground_texture import bake, subdivisions
-    from dataset import observations
+    from dataset import load_registration, observations
     from quality import unpack
     from refine_actors import Recording
     from refine_geometry import groups
@@ -137,6 +137,7 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument('--holdout', type=int, default=10)
     parser.add_argument('--spacing', type=float, default=3.)
+    parser.add_argument('--registration', type=Path, help='V10.6 camera corrections for training exposures')
     parser.add_argument('--refine-overhead', action='store_true',
                         help='Also save display.rvgs with thin overhead structures refitted against local backgrounds')
     args = parser.parse_args()
@@ -144,6 +145,7 @@ def main():
     start = time.perf_counter()
     model = Recording(args.model, allow_aligned=True)
     model.check_holdout(args.holdout)
+    registration = load_registration(args.registration, args.scene, model, args.holdout)
     frames = json.loads((args.scene/'cameras.json').read_text())['frames']
     poses = np.loadtxt(args.scene/'poses.csv', ndmin=2)[:, 1:].reshape(-1, 3, 4)
     if (not model.aligned or not 2 <= args.holdout <= len(frames) or not 0 < args.spacing < 100
@@ -154,7 +156,7 @@ def main():
     keys = groups(frames, args.holdout)
     selected = choose(keys, poses, args.spacing)
     samples, train, test = observations(args.scene, 2, len(frames), args.holdout, exclude_repeats=True,
-                                        align_masks=True, height_offsets=offsets)
+                                        align_masks=True, height_offsets=offsets, registration=registration)
     if len(train) != len(keys):
         raise ValueError('Mismatched training exposures')
     lo, ground, walls = map_surfaces(samples, poses[:, :, 3], frames[0]['lidar_translation'][2])
@@ -206,6 +208,8 @@ def main():
                 visible=int(visible-distant), distant=int(distant), ground_cells=int(np.isfinite(ground).sum()),
                 ground=road, overhead=overhead, facades=facades, bytes=path.stat().st_size,
                 seconds=round(time.perf_counter()-start, 2))
+    if registration is not None:
+        info['registration'] = str(args.registration)
     (args.out/'metrics.json').write_text(json.dumps(info, indent=2, allow_nan=False)+'\n')
     print(info)
 

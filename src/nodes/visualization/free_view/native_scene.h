@@ -49,6 +49,7 @@ struct NativeRefinement {
 // Immutable scene parameters and a reusable CUDA workspace shared by camera copies.
 class NativeScene {
 public:
+    virtual bool hasTimedExposure() const { return false; }
     virtual std::vector<ActorShift> match(uint64_t frame,uint64_t stamp,
                                           const std::vector<LiveTrack>& observations) const = 0;
     virtual ~NativeScene() = default;

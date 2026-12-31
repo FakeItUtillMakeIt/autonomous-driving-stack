@@ -394,6 +394,7 @@ private:
         uint64_t rendered=0,missed=0,interpolated=0,coasted=0;
         Clock::time_point deadline{},last_tick{},first_done{},last_done{};
         double total_ms=0;
+        FrameTimes renderTimes,encodeTimes;
         std::uint64_t last_profiled=0;
         try {
             if (paced_ && gpu_ && !prepareCuda()) throw std::runtime_error("CUDA startup failed");
@@ -487,6 +488,8 @@ private:
                     ctrl.dirty=false;
                     if (paced_) {
                         last_done=write_done;
+                        renderTimes.observe(render_done-begin);
+                        encodeTimes.observe(write_done-render_done);
                         if (!rendered) first_done=last_done;
                         // Report the first output using this snapshot, not every interpolated pose.
                         if (!paused && scene.upload_id!=last_profiled &&
@@ -537,9 +540,10 @@ private:
             if (adaptive_) LOG_INFO_FMT("[DisplayLag] coasted={} final_ms={:.2f}",coasted,
                 std::chrono::duration<double,std::milli>(lag_.lag).count());
             const double span=std::chrono::duration<double>(last_map_-first_map_).count();
-            LOG_INFO_FMT("[FreeView] maps={} map_hz={:.2f} rendered={} render_hz={:.2f} interpolated={} missed={} avg_ms={:.2f}",
+            LOG_INFO_FMT("[FreeView] maps={} map_hz={:.2f} rendered={} render_hz={:.2f} interpolated={} missed={} avg_ms={:.2f} "
+                         "render_p95_ms={:.1f} encode_p95_ms={:.1f}",
                          maps_,span>0?(maps_-1)/span:0.,rendered,seconds>0?(rendered-1)/seconds:0.,
-                         interpolated,missed,rendered ? total_ms/rendered:0.);
+                         interpolated,missed,rendered ? total_ms/rendered:0.,renderTimes.p95ms(),encodeTimes.p95ms());
         }
     }
 

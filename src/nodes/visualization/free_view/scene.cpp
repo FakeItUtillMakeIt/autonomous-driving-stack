@@ -363,7 +363,8 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                     refinement.ground_height=std::max(1.f,mesh.eye[2]-float(pose.ego_z)-s.plane[2]);
                     refinement.grid_width=s.width;
                     refinement.grid_height=s.height;
-                    const auto gains=refinement.quality>=76 ? nativeExposure(s) : std::array<float,6>{};
+                    const bool estimate=refinement.quality>=76 && !camera.native_scene->hasTimedExposure();
+                    const auto gains=estimate ? nativeExposure(s) : std::array<float,6>{};
                     for (size_t k=0;k<s.sky.size();++k) {
                         if (!s.pixels[k].isContinuous() || s.pixels[k].cols!=4*s.width ||
                             s.pixels[k].rows!=4*s.height || s.grids[k].size()!=size_t(s.width)*s.height)
@@ -373,7 +374,7 @@ cv::Mat Scene::render(const Camera& camera, bool gpu, TemporalResolve* history) 
                         std::copy_n(s.sky[k].eye.val,3,c.eye);
                         c.bgr=s.pixels[k].data;
                         c.grid=reinterpret_cast<const GridVertex*>(s.grids[k].data());
-                        if (refinement.quality>=76) c.gain=gains[k];
+                        if (estimate) c.gain=gains[k];
                     }
                     if (refinement.quality>=76) residual.release();
                 }

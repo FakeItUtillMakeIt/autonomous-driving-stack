@@ -74,6 +74,73 @@ TEST(FreeView, NativeExposureUsesOnlySharedStaticDepth) {
     EXPECT_FLOAT_EQ(nativeExposure(s)[0],1);
 }
 
+TEST(FreeView, TimedExposureMatchesFrameAndFiltersOnlyCompatibleDistantRays) {
+    if (!cudaAvailable()) GTEST_SKIP();
+    const auto path=std::filesystem::temp_directory_path()/"test-free-view-exposure.rvgs";
+    NativeOptions opt;
+    opt.environment=path.string()+".bin";
+    const uint64_t times[]={100000000,200000000};
+    auto write=[](auto& out,const auto& data){out.write(reinterpret_cast<const char*>(&data),sizeof(data));};
+    {
+        std::ofstream out(path,std::ios::binary);
+        out.write("RVGS0001",8);
+        const unsigned header[]={1,2,1,4},id=0;
+        const float poses[]={0,0,0,1,0, 0,0,0,1,0};
+        const float geometry[]={0,0,-5,.02,0,0,.02,0,.01,.99},sh[12]={};
+        write(out,header); write(out,times); write(out,id); write(out,poses); write(out,geometry); write(out,sh);
+    }
+    auto environment=[&](bool timed,float red) {
+        std::ofstream out(opt.environment,std::ios::binary);
+        out.write(timed ? "RVENV002" : "RVENV001",8);
+        const unsigned dims[]={2,2,2,8},empty[8]={};
+        write(out,dims); write(out,times);
+        for(int i=0;i<(timed ? 36 : 18);++i) write(out,i==18 ? red : 1.f);
+        write(out,empty);
+    };
+    environment(true,3.f);
+    EXPECT_THROW(loadNativeScene(path.string(),opt),std::runtime_error);
+    environment(true,1.1f);
+    auto renderer=loadNativeScene(path.string(),opt);
+    EXPECT_TRUE(renderer->hasTimedExposure());
+    MeshView m{17,17,16,65,{0,0,0},{1,0,0,0,1,0,0,0,1},{}};
+    cv::Mat3b image(17,17),input(8,8,cv::Vec3b::all(100));
+    cv::Mat1f depth(17,17);
+    GridVertex grid[4]={};
+    for(auto& cell:grid) cell.pad=9;
+    NativeRefinement ref;
+    ref.quality=79;
+    ref.cameras=1;
+    ref.temporal=true;
+    ref.grid_width=ref.grid_height=2;
+    ref.ground_height=1;
+    auto& cam=ref.views[0];
+    cam.grid=grid;
+    cam.bgr=input.data;
+    cam.gain=.5f;
+    cam.rays[2]=cam.rays[5]=4;
+    cam.rays[8]=1;
+    auto sample=[&](int frame) {
+        renderer->render(m,frame,times[frame],image.data,depth.ptr<float>(),false,nullptr,&ref);
+        EXPECT_GT(depth(8,8),1.e20f);
+        return image(8,8);
+    };
+    EXPECT_EQ(sample(0),cv::Vec3b::all(100));
+    const auto filtered=sample(1);
+    EXPECT_GT(filtered[2],100);
+    EXPECT_LT(filtered[2],110);
+    ref.reset=true;
+    EXPECT_EQ(sample(1),cv::Vec3b(100,100,110));
+    ref.reset=false;
+    input.setTo(cv::Scalar::all(200));
+    EXPECT_EQ(sample(1),cv::Vec3b(200,200,220));
+    environment(false,1.f);
+    renderer=loadNativeScene(path.string(),opt);
+    EXPECT_FALSE(renderer->hasTimedExposure());
+    EXPECT_EQ(sample(1),cv::Vec3b::all(100));
+    std::filesystem::remove(path);
+    std::filesystem::remove(opt.environment);
+}
+
 TEST(FreeView, LayeredSceneAppliesPitchToCentersAndCovariance) {
     if (!cudaAvailable()) GTEST_SKIP();
     const auto path=std::filesystem::temp_directory_path()/"test-free-view-layered.rvgs";
@@ -769,6 +836,17 @@ TEST(FreeView, VirtualViewSwitchAndMatchedCameraGuard) {
     const auto depth=virtualGround(data,m,img);
     EXPECT_NEAR(depth(7,4),3.68f,.001f);
     EXPECT_GT(depth(2,4),1.e20f);
+}
+
+TEST(FreeView, FrameTimingsRoundUpAndCountSlowFrames) {
+    using namespace std::chrono;
+    FrameTimes times;
+    EXPECT_DOUBLE_EQ(times.p95ms(),0.);
+    for(int i=0;i<19;++i) times.observe(microseconds(12345));
+    times.observe(milliseconds(300));
+    EXPECT_DOUBLE_EQ(times.p95ms(),12.4);
+    times.observe(milliseconds(201));
+    EXPECT_TRUE(std::isinf(times.p95ms()));
 }
 
 TEST(FreeView, DisplayLagAndCameraPredictionAreBounded) {

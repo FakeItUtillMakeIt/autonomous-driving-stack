@@ -7,11 +7,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from scipy.spatial import cKDTree
 
 if __package__:
     from . import multiview
-    from .dataset import observations, seed_cloud
+    from .dataset import corridor, observations, seed_cloud
     from .height_alignment import align
     from .quality import unpack
     from .refine_actors import Recording
@@ -20,18 +19,13 @@ if __package__:
     from .scene import export_ply, gpu, render
 else:
     import multiview
-    from dataset import observations, seed_cloud
+    from dataset import corridor, observations, seed_cloud
     from height_alignment import align
     from quality import unpack
     from refine_actors import Recording
     from refine_geometry import groups
     from refine_static import frustum, gradient_loss
     from scene import export_ply, gpu, render
-
-
-def corridor(xyz, route):
-    d, i = cKDTree(route[:, :2]).query(xyz[:, :2], workers=4)
-    return d, xyz[:, 2]-route[i, 2]
 
 
 def measured_layer(model, samples, count, route, rng):
@@ -50,7 +44,7 @@ def measured_layer(model, samples, count, route, rng):
     sh[:, 0] = (observed[:, 3:]-.5)/.28209479
     model.sh = np.concatenate((sh, model.sh[n:]))
     model.geom = np.concatenate((geom, model.geom[n:]))
-    model.ids = model.ids[n-len(observed):]
+    model.ids = np.concatenate((np.zeros(len(observed), dtype=model.ids.dtype), model.ids[n:]))
     return len(observed)
 
 
@@ -119,6 +113,8 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument('--holdout', type=int, default=10)
     parser.add_argument('--epochs', type=int, default=15)
+    parser.add_argument('--static-budget', type=int,
+                        help='Reseed this many static rows. Regenerate row-indexed atlases if changed.')
     args = parser.parse_args()
     start = time.perf_counter()
     cv2.setNumThreads(1)
@@ -126,6 +122,11 @@ def main():
     frames = json.loads((args.scene/'cameras.json').read_text())['frames']
     poses = np.loadtxt(args.scene/'poses.csv', ndmin=2)
     n = int(np.searchsorted(model.ids, 1))
+    dynamic = len(model.ids)-n
+    if args.static_budget is not None:
+        if not 48 <= args.static_budget <= 10_000_000-dynamic:
+            parser.error('Static budget outside RVGS capacity')
+        n = args.static_budget
     if model.layers is None or n < 48 or args.epochs < 1 or not 2 <= args.holdout <= len(frames):
         parser.error('Expected a layered scene, holdout >=2 and positive epochs')
     model.check_holdout(args.holdout)
@@ -145,7 +146,7 @@ def main():
     if len(train) != len(keys):
         raise ValueError('Training exposure order mismatch')
     info.update(holdout=args.holdout, train_views=len(train), evaluation_views=len(test),
-                static=n, dynamic=len(model.ids)-n, epochs=args.epochs)
+                static=n, dynamic=dynamic, epochs=args.epochs)
     del test
     rng = np.random.default_rng(42)
     measured = measured_layer(model, samples, n*3//4, route, rng)

@@ -40,6 +40,14 @@
 
 [V9.6 车辆多视角纹理](docs/visualization/vehicle_textures_v96.md)将训练相机中的可见车身纹理按车辆坐标系保存。C++ 回放通过 `--vehicle-textures` 生成的配置加载图集，根据当前视角、遮挡和深度选择纹理。可选的 `--clear-ego` 生成单独的展示模型，清除自车轨迹内的近景漂浮点。
 
+[V10.0 至 V10.3 联合重建实验](docs/visualization/joint_v103.md)使用全图监督共同优化静态场景、远景与车辆，在静态预算内剪枝和分裂。支持 RVGS v3 回放、留出曝光评分和同机位视频对比。
+
+[V10.4 六路相机曝光与远景时序稳定](docs/visualization/exposure_v104.md)可复用 V10.3 场景和图集。scene-0103 上相机重叠区色差减小，整图 PSNR 略降。文档提供同机位对比与实时回放命令。
+
+[V10.5 静态场景细节实验](docs/visualization/static_detail_v105.md)支持按校正后的轨迹高度微调静态高斯，可选多视角补点和按重投影误差细分。scene-0103 上保留原高斯数量、只更新高处静态表面的方案整图评分最高。
+
+[V10.6 六路相机与静态地图配准](docs/visualization/registration_v106.md)可离线估计每路相机的外参和逐曝光位姿修正，仅用于静态重建。scene-0103 上留出特征的中位重投影误差降低 13.5%，原机位整图 PSNR 略降。
+
 ## 架构
 
 [动态规划示例](config/integrated/pipeline_dynamic_planning.json)把六路相机和同一帧点云融合为统一语义占用。跟踪器估计运动状态，确认移动的目标进入预测分支。规划器同时检查静态环境和未来各时段的目标位置。
